@@ -27,7 +27,7 @@ require(tomllib.loads(Path("zenoh/Cargo.toml").read_text())["package"]["version"
 PY_SOURCE
 
 case "${RELEASE_KIND:?}" in
-  zenoh-successor) release_packages=(bombay-zenoh) ;;
+  zenoh-successor|matching-successor) release_packages=(bombay-zenoh) ;;
   configuration-successor)
     release_packages=(bombay-zenoh-config bombay-zenoh-link-tls
       bombay-zenoh-plugin-trait bombay-zenoh-link bombay-zenoh-transport bombay-zenoh) ;;

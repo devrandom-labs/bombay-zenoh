@@ -15,7 +15,7 @@ compiler_version=$(rustc --version)
 
 packages=(bombay-zenoh-config bombay-zenoh-link-tls bombay-zenoh-plugin-trait
           bombay-zenoh-link bombay-zenoh-transport bombay-zenoh)
-case "${RELEASE_KIND:-tls-credential-successor}" in
+case "${RELEASE_KIND:-matching-successor}" in
   configuration-successor) source_profile=configuration-cohort ;;
   tls-security-successor) packages+=(bombay-zenoh-link-commons); source_profile=tls-security-cohort ;;
   tls-ingress-successor) packages+=(bombay-zenoh-link-commons); source_profile=tls-ingress-cohort ;;
@@ -24,6 +24,7 @@ case "${RELEASE_KIND:-tls-credential-successor}" in
   tls-transmit-successor) packages+=(bombay-zenoh-link-commons); source_profile=tls-transmit-cohort ;;
   tls-listener-successor) packages+=(bombay-zenoh-link-commons); source_profile=tls-listener-cohort ;;
   tls-credential-successor) packages+=(bombay-zenoh-link-commons); source_profile=tls-credential-cohort ;;
+  matching-successor) packages+=(bombay-zenoh-link-commons); source_profile=matching-cohort ;;
   *) printf 'Unknown compiler-floor cohort\n' >&2; exit 1 ;;
 esac
 package_arguments=()

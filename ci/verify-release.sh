@@ -4,7 +4,7 @@ set -euo pipefail
 PYTHONDONTWRITEBYTECODE=1 python3 ci/release_cohort_tests.py
 
 # This entrypoint must run through the repository's pinned Nix development shell.
-release_kind="${RELEASE_KIND:-tls-credential-successor}"
+release_kind="${RELEASE_KIND:-matching-successor}"
 release_packages=(
   bombay-validated-struct-macros bombay-validated-struct
   bombay-zenoh-link-commons bombay-zenoh-config bombay-zenoh-link-tls
@@ -50,9 +50,20 @@ for profile in debug release; do
     api::session::query_identifiers::accepted_queries_keep_their_reply_consumer_at_identifier_exhaustion -- --exact
   cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
     --no-default-features --features transport_tls api::session::query_retirement:: -- --nocapture
+  if [[ "$release_kind" == matching-successor ]]; then
+    matching_status=0
+    matching_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
+      --no-default-features --features transport_tls \
+      api::session::matching_capacity:: -- --test-threads=1) || matching_status=$?
+    printf '%s\n' "$matching_output"
+    [[ "$matching_status" == 0 ]]
+    [[ "$matching_output" == *'test api::session::matching_capacity::matching_changes_share_one_pending_observation ... ok'* ]]
+    [[ "$matching_output" == *'test api::session::matching_capacity::retiring_idle_matching_listener_allows_session_close_from_callback_drop ... ok'* ]]
+    [[ "$matching_output" == *'test result: ok. 2 passed; 0 failed; 0 ignored;'* ]]
+  fi
   if [[ "$release_kind" == receive-budget-successor || "$release_kind" == tls-lifetime-successor ||
         "$release_kind" == tls-transmit-successor || "$release_kind" == tls-listener-successor ||
-        "$release_kind" == tls-credential-successor ]]; then
+        "$release_kind" == tls-credential-successor || "$release_kind" == matching-successor ]]; then
     receive_budget_status=0
     receive_budget_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls,unstable \
@@ -64,7 +75,8 @@ for profile in debug release; do
     [[ "$receive_budget_output" == *'test result: ok. 2 passed; 0 failed; 0 ignored;'* ]]
   fi
   if [[ "$release_kind" == tls-lifetime-successor || "$release_kind" == tls-transmit-successor ||
-        "$release_kind" == tls-listener-successor || "$release_kind" == tls-credential-successor ]]; then
+        "$release_kind" == tls-listener-successor || "$release_kind" == tls-credential-successor ||
+        "$release_kind" == matching-successor ]]; then
     tls_connections_status=0
     tls_connections_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls,unstable \
@@ -137,6 +149,9 @@ case "$release_kind" in
     successor_packages=(bombay-zenoh-config bombay-zenoh-link-tls
       bombay-zenoh-plugin-trait bombay-zenoh-link bombay-zenoh-transport bombay-zenoh)
     source_profile=tls-credential-cohort ;;
+  matching-successor)
+    successor_packages=(bombay-zenoh)
+    source_profile=matching-cohort ;;
   *) printf 'Unknown verification cohort\n' >&2; exit 1 ;;
 esac
 successor_arguments=()

@@ -67,12 +67,14 @@ class ReleaseKind(enum.Enum):
     TLS_TRANSMIT_SUCCESSOR = "tls-transmit-successor"
     TLS_LISTENER_SUCCESSOR = "tls-listener-successor"
     TLS_CREDENTIAL_SUCCESSOR = "tls-credential-successor"
+    MATCHING_SUCCESSOR = "matching-successor"
 
 
 RECEIVE_BUDGET_RELEASES = {
     ReleaseKind.RECEIVE_BUDGET_SUCCESSOR, ReleaseKind.TLS_LIFETIME_SUCCESSOR,
     ReleaseKind.TLS_TRANSMIT_SUCCESSOR, ReleaseKind.TLS_LISTENER_SUCCESSOR,
     ReleaseKind.TLS_CREDENTIAL_SUCCESSOR,
+    ReleaseKind.MATCHING_SUCCESSOR,
 }
 CONFIGURATION_RELEASES = {ReleaseKind.CONFIGURATION_SUCCESSOR} | RECEIVE_BUDGET_RELEASES
 TLS_INGRESS_RELEASES = {ReleaseKind.TLS_INGRESS_SUCCESSOR} | RECEIVE_BUDGET_RELEASES
@@ -132,6 +134,14 @@ def identity(owner):
 
 
 def published_dependencies(release_kind):
+    if release_kind is ReleaseKind.MATCHING_SUCCESSOR:
+        return published_dependencies(ReleaseKind.TLS_CREDENTIAL_SUCCESSOR) | {
+            "zenoh-config": "d9df03cd5cbc5ca73e4edd890cff9c266039f6b7eff009c85b31c75107725008",
+            "zenoh-link": "f193bec5577a5faa46b1626dc8801132e1b4c867192b56ed53911415cf71bc80",
+            "zenoh-link-tls": "129ee9799e89b4d51b6b088fd8c3a0adbb295f64507cb8424d4678ba631e18a0",
+            "zenoh-plugin-trait": "95271caa6b3def7d3899eae21156d6187517c8bfa60e3b1a910afa3bb8a92f5d",
+            "zenoh-transport": "f5a719898a42daa0d5e09a4205acca2beb682ac8e273fe4e9d8ce1b407c54e60",
+        }
     if release_kind is ReleaseKind.TLS_CREDENTIAL_SUCCESSOR:
         return {
             "zenoh-link-commons": "4ee6a33e6e4e1c34d1899a4b18e262e5aaece24738776f4431cf8bb6b6e755d5",
@@ -152,6 +162,10 @@ def published_dependencies(release_kind):
 
 
 def published_revision(owner, release_kind):
+    if release_kind is ReleaseKind.MATCHING_SUCCESSOR:
+        if owner in CONFIGURATION_CANDIDATES - {"zenoh"}:
+            return "aad997e26815ebfffd85de7a402f8b56c0fc2924"
+        return published_revision(owner, ReleaseKind.TLS_CREDENTIAL_SUCCESSOR)
     if release_kind is ReleaseKind.TLS_CREDENTIAL_SUCCESSOR and owner == "zenoh-link-commons":
         return "f0abe8f0106de20863e1e04e2883951b16c96b57"
     if (release_kind in {ReleaseKind.TLS_TRANSMIT_SUCCESSOR, ReleaseKind.TLS_LISTENER_SUCCESSOR}
@@ -165,6 +179,8 @@ def published_revision(owner, release_kind):
 
 
 def published_owners(release_kind):
+    if release_kind is ReleaseKind.MATCHING_SUCCESSOR:
+        return set(EDGES) - {"zenoh"}
     if release_kind is ReleaseKind.TLS_LISTENER_SUCCESSOR:
         return set(EDGES) - TLS_SECURITY_CANDIDATES
     if release_kind is ReleaseKind.TLS_TRANSMIT_SUCCESSOR:
@@ -181,6 +197,8 @@ def published_owners(release_kind):
 
 
 def version(owner, release_kind=ReleaseKind.INITIAL_COHORT):
+    if release_kind is ReleaseKind.MATCHING_SUCCESSOR:
+        return "1.10.16" if owner == "zenoh" else version(owner, ReleaseKind.TLS_CREDENTIAL_SUCCESSOR)
     if release_kind is ReleaseKind.TLS_CREDENTIAL_SUCCESSOR:
         return {
             "zenoh-config": "1.10.5", "zenoh-plugin-trait": "1.10.5",
