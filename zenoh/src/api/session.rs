@@ -28,7 +28,7 @@ use std::{
 use async_trait::async_trait;
 use itertools::Itertools;
 use once_cell::sync::OnceCell;
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 #[cfg(test)]
 use tokio::task::JoinHandle;
 use tracing::{error, info, span::EnteredSpan, trace, warn};
@@ -179,7 +179,7 @@ pub(crate) struct SessionState {
     pub(crate) liveliness_subscribers: HashMap<Id, Arc<SubscriberState>>,
     pub(crate) queryables: HashMap<Id, Arc<QueryableState>>,
     pub(crate) remote_queryables: HashMap<Id, (KeyExpr<'static>, bool)>,
-    pub(crate) matching_listeners: HashMap<Id, Arc<MatchingListenerState>>,
+    matching_listeners: HashMap<Id, (watch::Sender<()>, Arc<MatchingListenerState>)>,
     pub(crate) transport_events_listeners: HashMap<Id, Arc<TransportEventsListenerState>>,
     pub(crate) link_events_listeners: HashMap<Id, Arc<LinkEventsListenerState>>,
     pub(crate) queries: HashMap<RequestId, QueryState>,
@@ -245,6 +245,14 @@ impl SpannedPrimitives {
 }
 
 impl SessionState {
+    fn notify_matching_listeners(&self, key_expr: &KeyExpr, match_type: MatchingStatusType) {
+        for (refresh, listener) in self.matching_listeners.values() {
+            if listener.is_matching(key_expr, match_type) {
+                let _no_receiver = refresh.send(());
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn primitives(&self) -> ZResult<SpannedPrimitives> {
         let primitives = self
@@ -1815,9 +1823,9 @@ impl Session {
                 body: DeclareBody::DeclareSubscriber(DeclareSubscriber { id, wire_expr }),
             });
             let state = zread!(self.0.state);
-            self.update_matching_status(&state, &key_expr, MatchingStatusType::Subscribers, true)
+            state.notify_matching_listeners(&key_expr, MatchingStatusType::Subscribers)
         } else if origin == Locality::SessionLocal {
-            self.update_matching_status(&state, key_expr, MatchingStatusType::Subscribers, true)
+            state.notify_matching_listeners(key_expr, MatchingStatusType::Subscribers)
         }
 
         Ok(sub_state)
@@ -1869,11 +1877,9 @@ impl Session {
                                 }),
                             });
                             let state = zread!(self.0.state);
-                            self.update_matching_status(
-                                &state,
+                            state.notify_matching_listeners(
                                 &sub_state.key_expr,
                                 MatchingStatusType::Subscribers,
-                                false,
                             );
                             drop(state);
                         } else {
@@ -1882,11 +1888,9 @@ impl Session {
                     } else {
                         drop(state);
                         let state = zread!(self.0.state);
-                        self.update_matching_status(
-                            &state,
+                        state.notify_matching_listeners(
                             &sub_state.key_expr,
                             MatchingStatusType::Subscribers,
-                            false,
                         );
                         drop(state);
                     }
@@ -1964,12 +1968,7 @@ impl Session {
         }
 
         let state = zread!(self.0.state);
-        self.update_matching_status(
-            &state,
-            key_expr,
-            MatchingStatusType::Queryables(complete),
-            true,
-        );
+        state.notify_matching_listeners(key_expr, MatchingStatusType::Queryables(complete));
 
         Ok(qable_state)
     }
@@ -1999,11 +1998,9 @@ impl Session {
                 drop(state);
             }
             let state = zread!(self.0.state);
-            self.update_matching_status(
-                &state,
+            state.notify_matching_listeners(
                 &qable_state.key_expr,
                 MatchingStatusType::Queryables(qable_state.complete),
-                false,
             );
             drop(state);
 
@@ -2184,23 +2181,63 @@ impl Session {
             match_type,
             callback,
         });
-        state.matching_listeners.insert(id, listener_state.clone());
-        drop(state);
-        match listener_state.current.lock() {
-            Ok(mut current) => {
-                if self
-                    .matching_status(key_expr, listener_state.destination, match_type)
-                    .map(|s| s.matching())
-                    .unwrap_or(true)
-                {
-                    *current = true;
-                    listener_state
-                        .callback
-                        .call(MatchingStatus { matching: true });
+        // Serialize the initial snapshot before the listener is visible to updates.
+        let mut current = listener_state
+            .current
+            .lock()
+            .expect("the unpublished matching listener has not been locked");
+        let (refresh, mut pending) = watch::channel(());
+        state
+            .matching_listeners
+            .insert(id, (refresh, listener_state.clone()));
+        let session = self.downgrade();
+        let listener = Arc::downgrade(&listener_state);
+        self.0
+            .task_controller
+            .spawn_with_rt(zenoh_runtime::ZRuntime::Net, async move {
+                while pending.changed().await.is_ok() {
+                    let Some(listener) = listener.upgrade() else {
+                        break;
+                    };
+                    // Snapshot lookup and user callbacks run outside the Session state lock.
+                    match listener.current.lock() {
+                        Ok(mut current) => {
+                            if pending.has_changed().is_err() {
+                                break;
+                            }
+                            let Ok(status) = session.matching_status(
+                                &listener.key_expr,
+                                listener.destination,
+                                listener.match_type,
+                            ) else {
+                                continue;
+                            };
+                            if *current != status.matching() {
+                                *current = status.matching();
+                                listener.callback.call(status);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                "Error trying to acquire MatchingListener lock: {error}"
+                            );
+                            break;
+                        }
+                    };
                 }
-            }
-            Err(e) => tracing::error!("Error trying to acquire MatchingListener lock: {}", e),
+            });
+        drop(state);
+        if self
+            .matching_status(key_expr, listener_state.destination, match_type)
+            .map(|s| s.matching())
+            .unwrap_or(true)
+        {
+            *current = true;
+            listener_state
+                .callback
+                .call(MatchingStatus { matching: true });
         }
+        drop(current);
         Ok(listener_state)
     }
 
@@ -2261,54 +2298,8 @@ impl Session {
         }
     }
 
-    pub(crate) fn update_matching_status(
-        &self,
-        state: &SessionState,
-        key_expr: &KeyExpr,
-        match_type: MatchingStatusType,
-        status_value: bool,
-    ) {
-        for msub in state.matching_listeners.values() {
-            if msub.is_matching(key_expr, match_type) {
-                // Cannot hold session lock when calling tables (matching_status())
-                // TODO: check which ZRuntime should be used
-                self.0
-                    .task_controller
-                    .spawn_with_rt(zenoh_runtime::ZRuntime::Net, {
-                        let session = self.downgrade();
-                        let msub = msub.clone();
-                        async move {
-                            match msub.current.lock() {
-                                Ok(mut current) => {
-                                    if *current != status_value {
-                                        if let Ok(status) = session.matching_status(
-                                            &msub.key_expr,
-                                            msub.destination,
-                                            msub.match_type,
-                                        ) {
-                                            if status.matching() == status_value {
-                                                *current = status_value;
-                                                let callback = msub.callback.clone();
-                                                callback.call(status)
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::error!(
-                                        "Error trying to acquire MatchingListener lock: {}",
-                                        e
-                                    );
-                                }
-                            }
-                        }
-                    });
-            }
-        }
-    }
-
     pub(crate) fn undeclare_matches_listener_inner(&self, sid: Id) -> ZResult<()> {
-        let state = {
+        let registration = {
             let mut state = zwrite!(self.0.state);
             if state.primitives.is_none() {
                 return Ok(());
@@ -2317,8 +2308,10 @@ impl Session {
             state.matching_listeners.remove(&sid)
         };
 
-        if let Some(state) = state {
-            trace!("undeclare_matches_listener_inner({:?})", state);
+        if let Some((refresh, listener)) = registration {
+            // Callback destruction can close the session and wait for its tasks.
+            drop(refresh);
+            trace!("undeclare_matches_listener_inner({:?})", listener);
             Ok(())
         } else {
             Err(zerror!("Unable to find MatchingListener").into())
@@ -3170,12 +3163,7 @@ impl Primitives for WeakSession {
                     {
                         Ok(expr) => {
                             state.remote_subscribers.insert(m.id, expr.clone());
-                            self.update_matching_status(
-                                &state,
-                                &expr,
-                                MatchingStatusType::Subscribers,
-                                true,
-                            );
+                            state.notify_matching_listeners(&expr, MatchingStatusType::Subscribers);
                         }
                         Err(err) => {
                             tracing::error!(
@@ -3193,12 +3181,7 @@ impl Primitives for WeakSession {
                     return; // Session closing or closed
                 }
                 if let Some(expr) = state.remote_subscribers.remove(&m.id) {
-                    self.update_matching_status(
-                        &state,
-                        &expr,
-                        MatchingStatusType::Subscribers,
-                        false,
-                    );
+                    state.notify_matching_listeners(&expr, MatchingStatusType::Subscribers);
                 } else {
                     tracing::error!("Received Undeclare Subscriber for unknown id: {}", m.id);
                 }
@@ -3219,18 +3202,14 @@ impl Primitives for WeakSession {
                                 .remote_queryables
                                 .insert(m.id, (expr.clone(), m.ext_info.complete));
                             if let Some((prev_expr, prev_complete)) = prev {
-                                self.update_matching_status(
-                                    &state,
+                                state.notify_matching_listeners(
                                     &prev_expr,
                                     MatchingStatusType::Queryables(prev_complete),
-                                    false,
                                 );
                             }
-                            self.update_matching_status(
-                                &state,
+                            state.notify_matching_listeners(
                                 &expr,
                                 MatchingStatusType::Queryables(m.ext_info.complete),
-                                true,
                             );
                         }
                         Err(err) => {
@@ -3249,12 +3228,8 @@ impl Primitives for WeakSession {
                     return; // Session closing or closed
                 }
                 if let Some((expr, complete)) = state.remote_queryables.remove(&m.id) {
-                    self.update_matching_status(
-                        &state,
-                        &expr,
-                        MatchingStatusType::Queryables(complete),
-                        false,
-                    );
+                    state
+                        .notify_matching_listeners(&expr, MatchingStatusType::Queryables(complete));
                 } else {
                     tracing::error!("Received Undeclare Queryable for unknown id: {}", m.id);
                 }
@@ -3825,6 +3800,127 @@ impl Closeable for Session {
 
     fn get_closee(&self) -> Self::TClosee {
         self.downgrade()
+    }
+}
+
+#[cfg(test)]
+mod matching_capacity {
+    use std::{sync::Arc, time::Duration};
+
+    use tokio::{sync::mpsc, time::timeout};
+    use zenoh_config::Config;
+    use zenoh_core::Wait;
+
+    use crate::{
+        handlers::{Callback, CallbackDrop, IntoHandler},
+        key_expr::KeyExpr,
+        matching::MatchingStatus,
+        sample::Locality,
+    };
+
+    use super::MatchingStatusType;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn retiring_idle_matching_listener_allows_session_close_from_callback_drop() {
+        let mut config = Config::default();
+        config.scouting.multicast.set_enabled(Some(false)).unwrap();
+        config.scouting.gossip.set_enabled(Some(false)).unwrap();
+        config.listen.endpoints.set(Vec::new()).unwrap();
+        config.connect.endpoints.set(Vec::new()).unwrap();
+        let session = crate::open(config).await.unwrap();
+        let key = KeyExpr::try_from("matching/capacity/idle").unwrap();
+        let (reports, mut closed) = mpsc::unbounded_channel();
+        let closing_session = session.clone();
+        let (callback, ()) = CallbackDrop {
+            callback: |_: MatchingStatus| {},
+            drop: move || {
+                let result = closing_session.close().wait();
+                reports.send(result).unwrap();
+            },
+        }
+        .into_handler();
+        let listener = session
+            .declare_matches_listener_inner(
+                &key,
+                Locality::SessionLocal,
+                MatchingStatusType::Subscribers,
+                callback,
+                None,
+            )
+            .unwrap();
+        let id = listener.id;
+        drop(listener);
+
+        let retired = session.undeclare_matches_listener_inner(id);
+        let closed = closed.try_recv();
+
+        assert!(retired.is_ok(), "{retired:?}");
+        assert!(matches!(closed, Ok(Ok(()))), "{closed:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn matching_changes_share_one_pending_observation() {
+        let mut config = Config::default();
+        config.scouting.multicast.set_enabled(Some(false)).unwrap();
+        config.scouting.gossip.set_enabled(Some(false)).unwrap();
+        config.listen.endpoints.set(Vec::new()).unwrap();
+        config.connect.endpoints.set(Vec::new()).unwrap();
+        let session = crate::open(config).await.unwrap();
+        let key = "matching/capacity/subscriber";
+        let key_expr = KeyExpr::try_from(key).unwrap();
+        let (observations, mut received) = mpsc::unbounded_channel();
+        let listener = session
+            .declare_matches_listener_inner(
+                &key_expr,
+                Locality::SessionLocal,
+                MatchingStatusType::Subscribers,
+                Callback::from(move |status: MatchingStatus| {
+                    observations.send(status.matching()).unwrap();
+                }),
+                None,
+            )
+            .unwrap();
+        let (remaining_subscriber, additional_owners) = {
+            let observation = listener.current.lock().unwrap();
+            let baseline = Arc::strong_count(&listener);
+            let remaining = session
+                .declare_subscriber(key)
+                .allowed_origin(Locality::SessionLocal)
+                .wait()
+                .unwrap();
+            // The last change is a removal, with a matching subscriber still present.
+            for _ in 0..4 {
+                let subscriber = session
+                    .declare_subscriber(key)
+                    .allowed_origin(Locality::SessionLocal)
+                    .wait()
+                    .unwrap();
+                subscriber.undeclare().wait().unwrap();
+            }
+            let retained = Arc::strong_count(&listener);
+            drop(observation);
+            (remaining, retained.saturating_sub(baseline))
+        };
+
+        let wait = Duration::from_secs(10);
+        let matching = timeout(wait, received.recv()).await;
+        let subscriber_retired = remaining_subscriber.undeclare().await;
+        let absent = timeout(wait, received.recv()).await;
+        let listener_retired = session.undeclare_matches_listener_inner(listener.id);
+        drop(listener);
+        let closed = session.close().await;
+        let callback_retired = timeout(wait, received.recv()).await;
+
+        assert!(matches!(matching, Ok(Some(true))), "{matching:?}");
+        assert!(subscriber_retired.is_ok(), "{subscriber_retired:?}");
+        assert!(matches!(absent, Ok(Some(false))), "{absent:?}");
+        assert!(listener_retired.is_ok(), "{listener_retired:?}");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert!(matches!(callback_retired, Ok(None)), "{callback_retired:?}");
+        assert!(
+            additional_owners <= 1,
+            "one matching listener retained {additional_owners} pending observation owners"
+        );
     }
 }
 
