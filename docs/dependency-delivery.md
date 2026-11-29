@@ -119,6 +119,13 @@ immutable dependencies. Both TLS owner profiles verify exact-limit
 file loading and the first excess byte, with omission preserving the
 original behavior.
 
+## Matching listener successor
+
+`matching-successor` verifies SDK `1.10.16` against the existing eight
+published support archives. `matching-cohort` tests the extracted SDK
+with its registry dependency graph. The source gate exercises bounded
+refresh work and callback shutdown in both build profiles.
+
 ## Review, merge and publication
 
 The controlled repository starts `main` at the exact upstream base. Corrections
