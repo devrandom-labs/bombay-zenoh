@@ -372,6 +372,11 @@ impl TransportManager {
     }
 
     pub async fn close_unicast(&self) {
+        self.close_unicast_listeners().await;
+        self.close_unicast_transports().await;
+    }
+
+    pub(crate) async fn close_unicast_listeners(&self) {
         tracing::trace!("TransportManagerUnicast::clear()");
 
         let mut pl_guard = zasynclock!(self.state.unicast.link_managers)
@@ -384,7 +389,9 @@ impl TransportManager {
                 let _ = pl.del_listener(ep).await;
             }
         }
+    }
 
+    pub(crate) async fn close_unicast_transports(&self) {
         let mut tu_guard = zasynclock!(self.state.unicast.transports)
             .drain()
             .map(|(_, v)| v)
@@ -418,7 +425,10 @@ impl TransportManager {
             let lm: LinkManagerUnicast = match link_kind {
                 LinkKind::Tls => {
                     let manager = match &self.tls_connections {
-                        Some(limit) => tls::LinkManagerUnicastTls::with_connection_limit(sender, Arc::clone(limit)),
+                        Some(limit) => tls::LinkManagerUnicastTls::with_connection_limit(
+                            sender,
+                            Arc::clone(limit),
+                        ),
                         None => tls::LinkManagerUnicastTls::new(sender),
                     };
                     Arc::new(manager.with_credential_reads(self.tls_credential_reads.clone()))

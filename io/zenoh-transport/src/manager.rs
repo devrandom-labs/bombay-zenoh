@@ -713,6 +713,7 @@ pub struct TransportManager {
     #[cfg(feature = "stats")]
     pub(crate) stats: zenoh_stats::StatsRegistry,
     pub(crate) task_controller: TaskController,
+    closed: Arc<tokio::sync::OnceCell<()>>,
 }
 
 impl TransportManager {
@@ -785,6 +786,7 @@ impl TransportManager {
             #[cfg(feature = "stats")]
             stats,
             task_controller: TaskController::default(),
+            closed: Arc::default(),
         };
 
         // @TODO: this should be moved into the unicast module
@@ -828,10 +830,25 @@ impl TransportManager {
     }
 
     pub async fn close(&self) {
-        // Join incoming establishments before draining their registered transports.
-        self.task_controller.terminate_all_async().await;
-        self.close_unicast().await;
-        self.close_multicast().await;
+        // A caller's deadline may expire while a previously admitted peer is
+        // being established. Keep its teardown owned by the native runtime.
+        let manager = self.clone();
+        zenoh_runtime::ZRuntime::Net
+            .spawn(async move {
+                manager
+                    .closed
+                    .get_or_init(|| async {
+                        manager.close_unicast_listeners().await;
+                        manager.task_controller.terminate_all_async().await;
+                        manager.close_unicast_transports().await;
+                        manager.close_multicast().await;
+                        #[cfg(feature = "transport_tls")]
+                        manager.tls_credential_reads.wait().await;
+                    })
+                    .await;
+            })
+            .await
+            .expect("native transport close task failed");
     }
 
     /*************************************/
