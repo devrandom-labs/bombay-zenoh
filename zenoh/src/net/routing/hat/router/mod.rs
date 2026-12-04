@@ -22,7 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
     iter, mem,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use itertools::Itertools;
@@ -67,8 +67,8 @@ mod token;
 
 use crate::net::{common::AutoConnect, protocol::network::SuccessorEntry};
 
-fn start_trees_worker(runtime: &Runtime, region: Region) -> flume::Sender<Arc<TablesLock>> {
-    let (tx, rx) = flume::bounded::<Arc<TablesLock>>(1);
+fn start_trees_worker(runtime: &Runtime, region: Region) -> flume::Sender<Weak<TablesLock>> {
+    let (tx, rx) = flume::bounded::<Weak<TablesLock>>(1);
     runtime.spawn_abortable(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(
@@ -76,6 +76,9 @@ fn start_trees_worker(runtime: &Runtime, region: Region) -> flume::Sender<Arc<Ta
             ))
             .await;
             let Ok(tables_ref) = rx.recv_async().await else {
+                break;
+            };
+            let Some(tables_ref) = tables_ref.upgrade() else {
                 break;
             };
             let mut wtables = zwrite!(tables_ref.tables);
@@ -97,7 +100,7 @@ pub(crate) struct Hat {
     router_tokens: HashSet<Arc<Resource>>,
     router_qabls: HashSet<Arc<Resource>>,
     routers_net: Option<Network>,
-    routers_trees_worker: Option<flume::Sender<Arc<TablesLock>>>,
+    routers_trees_worker: Option<flume::Sender<Weak<TablesLock>>>,
     #[cfg(test)]
     disable_async_tree_computation: bool,
 }
@@ -168,13 +171,13 @@ impl Hat {
         tables.faces.values().find(|face| face.zid == *zid)
     }
 
-    fn compute_trees_async(&self, tables_ref: Arc<TablesLock>) {
+    fn compute_trees_async(&self, tables_ref: &Arc<TablesLock>) {
         tracing::trace!("Schedule trees computation");
         let worker = self
             .routers_trees_worker
             .as_ref()
             .expect("router tree worker should be initialized");
-        if let Err(err) = worker.try_send(tables_ref) {
+        if let Err(err) = worker.try_send(Arc::downgrade(tables_ref)) {
             tracing::trace!(%err, "Failed to schedule routing tree computation");
         }
     }
@@ -185,12 +188,12 @@ impl Hat {
             if self.disable_async_tree_computation {
                 self.do_compute_trees(ctx.tables);
             } else {
-                self.compute_trees_async(ctx.tables_lock.clone());
+                self.compute_trees_async(ctx.tables_lock);
             }
         }
 
         #[cfg(not(test))]
-        self.compute_trees_async(ctx.tables_lock.clone());
+        self.compute_trees_async(ctx.tables_lock);
     }
 
     fn do_compute_trees(&mut self, tables: &mut TablesData) {
@@ -521,7 +524,7 @@ impl HatBaseTrait for Hat {
         drop(config);
         if let Some(net) = self.routers_net.as_mut() {
             if net.update_link_weights(router_link_weights) {
-                self.compute_trees_async(tables_ref.clone());
+                self.compute_trees_async(tables_ref);
             }
         }
         Ok(())
@@ -634,5 +637,57 @@ impl HatTrait for Hat {
             .collect::<HashSet<_>>();
 
         self.unregister_router_entities(removed_routers)
+    }
+}
+
+#[cfg(all(test, feature = "transport_tls"))]
+mod retirement {
+    use std::{sync::Arc, time::Duration};
+
+    use zenoh_config::WhatAmI;
+
+    use super::Hat;
+    use crate::api::session::tls_configuration;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_recomputation_does_not_retain_closed_router_tables() {
+        let mut config = tls_configuration();
+        config.set_mode(Some(WhatAmI::Router)).unwrap();
+        let session = crate::open(config).start().await.unwrap();
+        let tables = session
+            .runtime()
+            .static_runtime()
+            .unwrap()
+            .router()
+            .tables
+            .clone();
+        let released = Arc::downgrade(&tables);
+        // Hold one normal scheduling request buffered across close, independently
+        // of the worker's timer. The real worker stays attached to its runtime.
+        let (sender, pending) = flume::bounded(1);
+        let normal_sender = {
+            let mut state = tables.tables.write().unwrap();
+            let hat = state
+                .hats
+                .iter_mut()
+                .find_map(|(_, hat)| hat.as_any_mut().downcast_mut::<Hat>())
+                .unwrap();
+            let normal_sender = hat.routers_trees_worker.replace(sender).unwrap();
+            hat.compute_trees_async(&tables);
+            normal_sender
+        };
+        assert_eq!(pending.len(), 1);
+        drop(tables);
+        tokio::time::timeout(Duration::from_secs(3), async { session.close().await })
+            .await
+            .unwrap()
+            .unwrap();
+        drop(normal_sender);
+        drop(pending);
+        drop(session);
+        assert!(
+            released.upgrade().is_none(),
+            "queued work retained its own routing tables"
+        );
     }
 }

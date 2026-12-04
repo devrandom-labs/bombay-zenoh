@@ -194,6 +194,7 @@ def main():
                 "api::session::close_observers::a_panicking_destructor_preserves_native_close_and_retry",
                 "api::session::close_observers::closed_session_cannot_accept_another_publication",
                 "api::session::close_observers::a_closed_router_can_be_dropped_on_the_callers_thread",
+                "net::routing::hat::router::retirement::queued_recomputation_does_not_retain_closed_router_tables",
                 "api::session::close_observers::two_callback_destructors_can_close_their_own_session",
                 "net::runtime::orchestrator::tests::first_discovered_peer_completes_while_another_interface_is_busy",
                 "net::runtime::orchestrator::tests::cancelled_discovery_skips_remaining_advertised_addresses",
