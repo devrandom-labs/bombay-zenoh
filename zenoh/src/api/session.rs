@@ -3787,39 +3787,30 @@ where
 #[derive(Default)]
 pub(crate) struct SessionCloseArgs {
     pub(crate) wait_callbacks: bool,
+    #[cfg(test)]
+    after_transition: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 tokio::task_local! {
     static RETIRING_CALLBACKS: WeakSession;
 }
 
-impl WeakSession {
-    async fn finish_close(&self, primitives: Arc<dyn Primitives>, wait_callbacks: bool) {
-        // Removing the maps precedes native teardown. User callback destructors
-        // run outside the state lock and may synchronously close this session.
-        RETIRING_CALLBACKS.sync_scope(self.clone(), || {
-            let mut state = zwrite!(self.0.state);
-            let _queryables = std::mem::take(&mut state.queryables);
-            let _subscribers = std::mem::take(&mut state.subscribers);
-            let _liveliness_subscribers = std::mem::take(&mut state.liveliness_subscribers);
-            let _local_resources = std::mem::take(&mut state.local_resources);
-            let _remote_resources = std::mem::take(&mut state.remote_resources);
-            let _queries = std::mem::take(&mut state.queries);
-            let _matching_listeners = std::mem::take(&mut state.matching_listeners);
-            let _transport_event_listeners = std::mem::take(&mut state.transport_events_listeners);
-            let _link_event_listeners = std::mem::take(&mut state.link_events_listeners);
-            drop(state);
-        });
-        if wait_callbacks {
-            self.0.callbacks_drop_sync_group.wait_async().await;
-        }
-        self.0.task_controller.terminate_all_async().await;
-        if let Some(runtime) = self.0.runtime.static_runtime() {
-            info!(zid = %runtime.zid(), "close session");
-            runtime.get_closee().close_inner(()).await;
-        } else {
-            primitives.send_close();
-        }
+impl SessionState {
+    fn take_callbacks(&mut self) -> impl FnOnce() + Send + 'static {
+        // Preserve drop order outside the lock, including matching senders
+        // before subscriber callbacks. All future deliveries see the empty maps.
+        let retired = (
+            std::mem::take(&mut self.link_events_listeners),
+            std::mem::take(&mut self.transport_events_listeners),
+            std::mem::take(&mut self.matching_listeners),
+            std::mem::take(&mut self.queries),
+            std::mem::take(&mut self.remote_resources),
+            std::mem::take(&mut self.local_resources),
+            std::mem::take(&mut self.liveliness_subscribers),
+            std::mem::take(&mut self.subscribers),
+            std::mem::take(&mut self.queryables),
+        );
+        move || drop(retired)
     }
 }
 
@@ -3834,28 +3825,56 @@ impl Closee for WeakSession {
     }
 
     async fn close_inner(&self, close_args: SessionCloseArgs) {
-        let (closing, already_closing) = {
+        let (closing, retirement) = {
             let mut state = zwrite!(self.0.state);
-            let already_closing = state.closing.is_some();
-            if let Some(primitives) = state.primitives.take() {
+            let retirement = state.primitives.take().map(|primitives| {
+                let callbacks = state.take_callbacks();
+                let (finished, retired) = tokio::sync::oneshot::channel();
                 let owner = self.clone();
                 state.closing = Some(
                     async move {
-                        owner
-                            .finish_close(primitives, close_args.wait_callbacks)
-                            .await;
+                        // Even an unwinding destructor releases its sender. The shared
+                        // native cleanup is independent of any user destructor panic.
+                        let _ = retired.await;
+                        if close_args.wait_callbacks {
+                            owner.0.callbacks_drop_sync_group.wait_async().await;
+                        }
+                        owner.0.task_controller.terminate_all_async().await;
+                        if let Some(runtime) = owner.0.runtime.static_runtime() {
+                            info!(zid = %runtime.zid(), "close session");
+                            runtime.get_closee().close_inner(()).await;
+                        } else {
+                            primitives.send_close();
+                        }
                     }
                     .boxed()
                     .shared(),
                 );
-            }
-            (state.closing.clone(), already_closing)
+                (callbacks, finished)
+            });
+            (state.closing.clone(), retirement)
         };
+
+        #[cfg(test)]
+        if let Some(observe) = close_args.after_transition {
+            observe();
+        }
+        let first = retirement.is_some();
+        let panic = retirement.and_then(|(callbacks, finished)| {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                RETIRING_CALLBACKS.sync_scope(self.clone(), callbacks);
+            }));
+            let _ = finished.send(());
+            outcome.err()
+        });
         if let Some(closing) = closing {
             closing.await;
         }
-        if already_closing && close_args.wait_callbacks {
+        if !first && close_args.wait_callbacks {
             self.0.callbacks_drop_sync_group.wait_async().await;
+        }
+        if let Some(panic) = panic {
+            std::panic::resume_unwind(panic);
         }
     }
 }
@@ -3870,7 +3889,9 @@ impl Closeable for Session {
 
 #[cfg(all(test, feature = "transport_tls"))]
 mod close_observers {
-    use super::{tls_configuration, MatchingStatusType, Session};
+    use super::{
+        tls_configuration, Closee, MatchingStatusType, Primitives, Session, SessionCloseArgs,
+    };
     use crate::{
         handlers::{CallbackDrop, FifoChannel, IntoHandler},
         key_expr::KeyExpr,
@@ -3880,6 +3901,7 @@ mod close_observers {
     use std::{future::IntoFuture, sync::mpsc, time::Duration};
     use tokio::{sync::oneshot, time::timeout};
     use zenoh_core::Wait;
+    use zenoh_protocol::{core::Reliability, network::Push};
 
     fn on_listener_drop(session: &Session, close: impl FnOnce() + Send + Sync + 'static) {
         let mut close = Some(close);
@@ -3898,6 +3920,71 @@ mod close_observers {
             )
             .unwrap();
         drop(listener);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn closed_session_cannot_accept_another_publication() {
+        let session = crate::open(tls_configuration()).start().await.unwrap();
+        let subscriber = session
+            .declare_subscriber("close/publication")
+            .with(FifoChannel::new(1))
+            .await
+            .unwrap();
+        let target = session.downgrade();
+        let deliver = move || {
+            let mut push = Push::from(vec![42]);
+            push.wire_expr = "close/publication".into();
+            target.send_push_consume(&mut push, Reliability::default(), false);
+        };
+        deliver();
+        assert!(subscriber.try_recv().unwrap().is_some());
+        let closed = session.clone();
+        let observer = subscriber.handler().clone();
+        session
+            .downgrade()
+            .close_inner(SessionCloseArgs {
+                wait_callbacks: false,
+                after_transition: Some(Box::new(move || {
+                    assert!(closed.is_closed());
+                    deliver();
+                    assert!(observer.try_recv().unwrap().is_none());
+                })),
+            })
+            .await;
+        assert!(subscriber.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_panicking_destructor_preserves_native_close_and_retry() {
+        let mut config = tls_configuration();
+        config
+            .listen
+            .endpoints
+            .set(vec!["tls/127.0.0.1:0".parse().unwrap()])
+            .unwrap();
+        let session = crate::open(config).start().await.unwrap();
+        let address = session.runtime().static_runtime().unwrap().get_locators()[0]
+            .address()
+            .as_str()
+            .parse::<std::net::SocketAddr>()
+            .unwrap();
+        assert_eq!(
+            std::net::TcpListener::bind(address).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        on_listener_drop(&session, || panic!("test callback destructor"));
+        let error = session.close().await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<tokio::task::JoinError>()
+                .is_some_and(tokio::task::JoinError::is_panic),
+            "{error}"
+        );
+        timeout(Duration::from_secs(3), session.close().into_future())
+            .await
+            .unwrap()
+            .unwrap();
+        let _rebound = std::net::TcpListener::bind(address).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
