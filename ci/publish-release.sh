@@ -34,12 +34,12 @@ case "${RELEASE_KIND:?}" in
   tls-security-successor|tls-listener-successor)
     release_packages=(bombay-zenoh-link-commons bombay-zenoh-link-tls
       bombay-zenoh-link bombay-zenoh-transport bombay-zenoh) ;;
-  tls-ingress-successor)
+  tls-ingress-successor|session-startup-successor)
     release_packages=(bombay-zenoh-link-tls bombay-zenoh-link bombay-zenoh-transport bombay-zenoh) ;;
   receive-budget-successor|tls-lifetime-successor|tls-credential-successor)
     release_packages=(bombay-zenoh-config bombay-zenoh-link-tls
       bombay-zenoh-plugin-trait bombay-zenoh-link bombay-zenoh-transport bombay-zenoh) ;;
-  tls-transmit-successor|session-startup-successor) release_packages=(bombay-zenoh-transport bombay-zenoh) ;;
+  tls-transmit-successor) release_packages=(bombay-zenoh-transport bombay-zenoh) ;;
   *) printf 'Unknown release kind\n' >&2; exit 1 ;;
 esac
 package_arguments=()

@@ -144,9 +144,9 @@ class PackagedQueryEvidence(unittest.TestCase):
                 selected = {"zenoh"}
                 immutable_owner = "bombay-zenoh-link-commons"
             elif kind is ReleaseKind.SESSION_STARTUP_SUCCESSOR:
-                expected_versions = {"zenoh-transport": "1.10.10"}
+                expected_versions = {"zenoh-link-tls": "1.11.0", "zenoh-link": "1.11.0", "zenoh-transport": "1.10.10"}
                 expected_sdk = "1.11.0"
-                selected = {"zenoh-transport", "zenoh"}
+                selected = TLS_INGRESS_CANDIDATES
             self.assertEqual(selected - {"zenoh"}, set(expected_versions))
             sdk_version = version("zenoh", kind)
             self.assertEqual(sdk_version, expected_sdk)

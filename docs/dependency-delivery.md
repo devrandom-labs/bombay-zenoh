@@ -128,8 +128,8 @@ refresh work and callback shutdown in both build profiles.
 
 ## Session startup successor
 
-`session-startup-successor` qualifies transport `1.10.10` and SDK `1.11.0`
-against the seven immutable dependencies from `matching-successor`.
+`session-startup-successor` qualifies TLS link and link `1.11.0`, transport
+`1.10.10`, and SDK `1.11.0` against the five immutable dependencies from `matching-successor`.
 `session-startup-cohort` runs the native startup tests from the audited SDK
 archive using the audited transport. The separate `matching-successor`
 selection retains the original SDK and transport versions and checksums.

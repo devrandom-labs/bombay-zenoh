@@ -241,13 +241,13 @@ zenoh-crypto = { version = "=1.10.1", path = "commons/zenoh-crypto" }
 zenoh-examples = { version = "=1.10.1", path = "examples", default-features = false }
 zenoh-ext = { version = "=1.10.1", path = "zenoh-ext", default-features = false }
 zenoh-keyexpr = { version = "=1.10.1", path = "commons/zenoh-keyexpr", default-features = false }
-zenoh-link = { package = "bombay-zenoh-link", version = "=1.10.8", path = "io/zenoh-link" }
+zenoh-link = { package = "bombay-zenoh-link", version = "=1.11.0", path = "io/zenoh-link" }
 zenoh-link-commons = { package = "bombay-zenoh-link-commons", version = "=1.10.3", path = "io/zenoh-link-commons" }
 zenoh-link-quic = { version = "=1.10.1", path = "io/zenoh-links/zenoh-link-quic" }
 zenoh-link-quic_datagram = { version = "=1.10.1", path = "io/zenoh-links/zenoh-link-quic_datagram" }
 zenoh-link-serial = { version = "=1.10.1", path = "io/zenoh-links/zenoh-link-serial" }
 zenoh-link-tcp = { version = "=1.10.1", path = "io/zenoh-links/zenoh-link-tcp" }
-zenoh-link-tls = { package = "bombay-zenoh-link-tls", version = "=1.10.8", path = "io/zenoh-links/zenoh-link-tls" }
+zenoh-link-tls = { package = "bombay-zenoh-link-tls", version = "=1.11.0", path = "io/zenoh-links/zenoh-link-tls" }
 zenoh-link-udp = { version = "=1.10.1", path = "io/zenoh-links/zenoh-link-udp" }
 zenoh-link-unixpipe = { version = "=1.10.1", path = "io/zenoh-links/zenoh-link-unixpipe" }
 zenoh-link-unixsock_stream = { version = "=1.10.1", path = "io/zenoh-links/zenoh-link-unixsock_stream" }

@@ -106,6 +106,7 @@ Candidate SDK `1.11.0` adds `zenoh::open(config).start()` for applications
 that need to cancel and join startup. Call `opening.cancel()`, then await
 the same opening. An opening that already succeeded yields its session.
 Existing `.await` and `.wait()` callers retain their original behavior.
+TLS link and link `1.11.0` keep credential file reads owned across timeouts.
 Transport `1.10.10` joins incoming connection tasks before closing transports
 and reports the cause observed by a link when it closes.
 

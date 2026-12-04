@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-link"
-version = "1.10.8"
+version = "1.11.0"
 dependencies = [
  "bombay-zenoh-config",
  "bombay-zenoh-link-commons",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-link-tls"
-version = "1.10.8"
+version = "1.11.0"
 dependencies = [
  "async-trait",
  "base64",

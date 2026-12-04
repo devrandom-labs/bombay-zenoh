@@ -185,6 +185,11 @@ def main():
                 "api::builders::session::startup::committed_success_survives_late_cancellation",
                 "api::builders::session::startup::dropping_unclaimed_success_runs_close_on_sdk_executor",
                 "api::builders::session::startup::synchronous_wait_and_native_refusal_keep_their_results",
+                "api::builders::session::startup::legacy_invalid_configuration_is_returned_before_entering_executor",
+                "api::builders::session::startup::cancellation_joins_credential_reader_after_native_timeout",
+                "api::builders::session::startup::cancelling_listener_retry_skips_the_next_peer",
+                "api::builders::close::tests::close_deadline_keeps_native_teardown_owned",
+                "net::runtime::orchestrator::tests::first_discovered_peer_completes_while_another_interface_is_busy",
             )
         for profile_prefix, features, feature_arguments, query_tests in (
             ("", ("default", "transport_tls"), [], default_tests),

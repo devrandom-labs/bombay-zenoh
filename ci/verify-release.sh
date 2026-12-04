@@ -54,7 +54,7 @@ for profile in debug release; do
     startup_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls api::builders::session::startup::)
     printf '%s\n' "$startup_output"
-    [[ "$startup_output" == *'test result: ok. 5 passed; 0 failed; 0 ignored;'* ]]
+    [[ "$startup_output" == *'test result: ok. 8 passed; 0 failed; 0 ignored;'* ]]
   fi
   if [[ "$release_kind" == matching-successor || "$release_kind" == session-startup-successor ]]; then
     matching_status=0
@@ -156,7 +156,7 @@ case "$release_kind" in
       bombay-zenoh-plugin-trait bombay-zenoh-link bombay-zenoh-transport bombay-zenoh)
     source_profile=tls-credential-cohort ;;
   session-startup-successor)
-    successor_packages=(bombay-zenoh-transport bombay-zenoh)
+    successor_packages=(bombay-zenoh-link-tls bombay-zenoh-link bombay-zenoh-transport bombay-zenoh)
     source_profile=session-startup-cohort ;;
   matching-successor)
     successor_packages=(bombay-zenoh)
