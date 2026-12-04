@@ -551,9 +551,10 @@ async fn join_credential_read(
     // A detached result releases its connection slot before reporting the read
     // finished. A live connector takes the slot back before releasing the token.
     let finished = connection.tasks.token();
-    let (result, permit, finished) = tokio::task::spawn_blocking(move || (read(), permit, finished))
-        .await
-        .map_err(io::Error::other)?;
+    let (result, permit, finished) =
+        tokio::task::spawn_blocking(move || (read(), permit, finished))
+            .await
+            .map_err(io::Error::other)?;
     connection.permit = permit;
     drop(finished);
     result
