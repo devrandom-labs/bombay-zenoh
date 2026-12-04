@@ -270,9 +270,13 @@ impl TransportLinkUnicastUniversal {
     pub(super) async fn close(self) -> ZResult<()> {
         tracing::trace!("{}: closing", self.link);
         self.task_controller.terminate_all_async().await;
+        tracing::trace!(link = %self.link, "Link tasks stopped");
         self.pipeline.disable();
 
-        self.link.close(None).await
+        tracing::trace!(link = %self.link, "Closing underlying link");
+        let result = self.link.close(None).await;
+        tracing::trace!(link = %self.link, ?result, "Underlying link close returned");
+        result
     }
 }
 

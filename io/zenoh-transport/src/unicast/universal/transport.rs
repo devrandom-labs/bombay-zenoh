@@ -172,7 +172,9 @@ impl TransportUnicastUniversal {
 
         // Notify the callback that we have closed the transport
         if let Some(cb) = callback {
+            tracing::trace!(zid = %self.manager.config.zid, peer = %self.config.zid, "Calling transport closed callback");
             cb.closed();
+            tracing::trace!(zid = %self.manager.config.zid, peer = %self.config.zid, "Transport closed callback returned");
         }
         // Delete the transport on the manager - this should be the last step to ensure that no new transport to the same peer can be added while we are closing this transport.
         // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
