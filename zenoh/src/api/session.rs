@@ -3900,6 +3900,7 @@ mod close_observers {
     };
     use std::{future::IntoFuture, sync::mpsc, time::Duration};
     use tokio::{sync::oneshot, time::timeout};
+    use zenoh_config::WhatAmI;
     use zenoh_core::Wait;
     use zenoh_protocol::{core::Reliability, network::Push};
 
@@ -3920,6 +3921,15 @@ mod close_observers {
             )
             .unwrap();
         drop(listener);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_closed_router_can_be_dropped_on_the_callers_thread() {
+        let mut config = tls_configuration();
+        config.set_mode(Some(WhatAmI::Router)).unwrap();
+        let session = crate::open(config).start().await.unwrap();
+        session.close().await.unwrap();
+        drop(session);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

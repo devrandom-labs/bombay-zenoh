@@ -34,7 +34,6 @@ use zenoh_protocol::{
 };
 use zenoh_result::ZResult;
 use zenoh_sync::get_mut_unchecked;
-use zenoh_task::TerminatableTask;
 use zenoh_transport::unicast::TransportUnicast;
 
 use super::{
@@ -68,35 +67,27 @@ mod token;
 
 use crate::net::{common::AutoConnect, protocol::network::SuccessorEntry};
 
-struct TreesComputationWorker {
-    _task: TerminatableTask,
-    tx: flume::Sender<Arc<TablesLock>>,
-}
-
-impl TreesComputationWorker {
-    fn new(region: Region) -> Self {
-        let (tx, rx) = flume::bounded::<Arc<TablesLock>>(1);
-        let task = TerminatableTask::spawn_abortable(zenoh_runtime::ZRuntime::Net, async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    *TREES_COMPUTATION_DELAY_MS,
-                ))
-                .await;
-
-                if let Ok(tables_ref) = rx.recv_async().await {
-                    let mut wtables = zwrite!(tables_ref.tables);
-                    let tables = &mut *wtables;
-
-                    tables.hats[region]
-                        .as_any_mut()
-                        .downcast_mut::<Hat>()
-                        .unwrap()
-                        .do_compute_trees(&mut tables.data);
-                }
-            }
-        });
-        Self { _task: task, tx }
-    }
+fn start_trees_worker(runtime: &Runtime, region: Region) -> flume::Sender<Arc<TablesLock>> {
+    let (tx, rx) = flume::bounded::<Arc<TablesLock>>(1);
+    runtime.spawn_abortable(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                *TREES_COMPUTATION_DELAY_MS,
+            ))
+            .await;
+            let Ok(tables_ref) = rx.recv_async().await else {
+                break;
+            };
+            let mut wtables = zwrite!(tables_ref.tables);
+            let tables = &mut *wtables;
+            tables.hats[region]
+                .as_any_mut()
+                .downcast_mut::<Hat>()
+                .unwrap()
+                .do_compute_trees(&mut tables.data);
+        }
+    });
+    tx
 }
 
 pub(crate) struct Hat {
@@ -106,7 +97,7 @@ pub(crate) struct Hat {
     router_tokens: HashSet<Arc<Resource>>,
     router_qabls: HashSet<Arc<Resource>>,
     routers_net: Option<Network>,
-    routers_trees_worker: TreesComputationWorker,
+    routers_trees_worker: Option<flume::Sender<Arc<TablesLock>>>,
     #[cfg(test)]
     disable_async_tree_computation: bool,
 }
@@ -125,7 +116,7 @@ impl Hat {
             router_qabls: HashSet::new(),
             router_tokens: HashSet::new(),
             routers_net: None,
-            routers_trees_worker: TreesComputationWorker::new(region),
+            routers_trees_worker: None,
             #[cfg(test)]
             disable_async_tree_computation: false,
         }
@@ -179,7 +170,11 @@ impl Hat {
 
     fn compute_trees_async(&self, tables_ref: Arc<TablesLock>) {
         tracing::trace!("Schedule trees computation");
-        if let Err(err) = self.routers_trees_worker.tx.try_send(tables_ref) {
+        let worker = self
+            .routers_trees_worker
+            .as_ref()
+            .expect("router tree worker should be initialized");
+        if let Err(err) = worker.try_send(tables_ref) {
             tracing::trace!(%err, "Failed to schedule routing tree computation");
         }
     }
@@ -320,6 +315,7 @@ impl HatBaseTrait for Hat {
             link_weights_from_config(router_link_weights, ROUTERS_NET_NAME)?,
             self.region().bound(),
         ));
+        self.routers_trees_worker = Some(start_trees_worker(&runtime, self.region()));
         Ok(())
     }
 
