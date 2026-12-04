@@ -460,7 +460,7 @@ mod startup {
         let _rebound = TcpListener::bind(address).unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[tokio::test(flavor = "current_thread")]
     async fn committed_success_survives_late_cancellation() {
         let mut config = listening_config();
         config

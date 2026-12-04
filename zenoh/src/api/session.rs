@@ -805,7 +805,7 @@ impl Clone for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.0.strong_counter.fetch_sub(1, Ordering::Relaxed) == 1 {
+        if self.0.strong_counter.fetch_sub(1, Ordering::Relaxed) == 1 && !self.is_closed() {
             if let Err(error) = self.close().wait() {
                 tracing::error!(error)
             }
