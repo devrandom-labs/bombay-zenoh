@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh"
-version = "1.10.16"
+version = "1.11.0"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-link"
-version = "1.10.8"
+version = "1.11.0"
 dependencies = [
  "bombay-zenoh-config",
  "bombay-zenoh-link-commons",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-link-tls"
-version = "1.10.8"
+version = "1.11.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-transport"
-version = "1.10.9"
+version = "1.10.10"
 dependencies = [
  "async-trait",
  "bombay-zenoh-config",

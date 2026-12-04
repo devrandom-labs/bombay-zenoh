@@ -98,7 +98,8 @@ class PackagedQueryEvidence(unittest.TestCase):
         for kind in (ReleaseKind.TLS_SECURITY_SUCCESSOR, ReleaseKind.TLS_INGRESS_SUCCESSOR,
                      ReleaseKind.RECEIVE_BUDGET_SUCCESSOR, ReleaseKind.TLS_LIFETIME_SUCCESSOR,
                      ReleaseKind.TLS_TRANSMIT_SUCCESSOR, ReleaseKind.TLS_LISTENER_SUCCESSOR,
-                     ReleaseKind.TLS_CREDENTIAL_SUCCESSOR, ReleaseKind.MATCHING_SUCCESSOR):
+                     ReleaseKind.TLS_CREDENTIAL_SUCCESSOR, ReleaseKind.MATCHING_SUCCESSOR,
+                     ReleaseKind.SESSION_STARTUP_SUCCESSOR):
             manifest = Path("/tmp/packaged/Cargo.toml")
             owner = {"id": "owner", "manifest_path": str(manifest), "dependencies": []}
             expected_versions = {"zenoh-link-commons": "1.10.2", "zenoh-link-tls": "1.10.3",
@@ -142,6 +143,10 @@ class PackagedQueryEvidence(unittest.TestCase):
                 expected_sdk = "1.10.16"
                 selected = {"zenoh"}
                 immutable_owner = "bombay-zenoh-link-commons"
+            elif kind is ReleaseKind.SESSION_STARTUP_SUCCESSOR:
+                expected_versions = {"zenoh-link-tls": "1.11.0", "zenoh-link": "1.11.0", "zenoh-transport": "1.10.10"}
+                expected_sdk = "1.11.0"
+                selected = TLS_INGRESS_CANDIDATES
             self.assertEqual(selected - {"zenoh"}, set(expected_versions))
             sdk_version = version("zenoh", kind)
             self.assertEqual(sdk_version, expected_sdk)
@@ -190,7 +195,7 @@ class PackagedQueryEvidence(unittest.TestCase):
 
     def test_source_profiles_refuse_conflicting_release_kinds(self):
         registry_kind = query_release_kind(QuerySourceProfile.REGISTRY, None)
-        self.assertIs(registry_kind, ReleaseKind.MATCHING_SUCCESSOR)
+        self.assertIs(registry_kind, ReleaseKind.SESSION_STARTUP_SUCCESSOR)
         for profile, expected in ((QuerySourceProfile.CONFIGURATION_COHORT, ReleaseKind.CONFIGURATION_SUCCESSOR),
                                   (QuerySourceProfile.TLS_SECURITY_COHORT, ReleaseKind.TLS_SECURITY_SUCCESSOR),
                                   (QuerySourceProfile.TLS_INGRESS_COHORT, ReleaseKind.TLS_INGRESS_SUCCESSOR),
@@ -199,7 +204,8 @@ class PackagedQueryEvidence(unittest.TestCase):
                                   (QuerySourceProfile.TLS_TRANSMIT_COHORT, ReleaseKind.TLS_TRANSMIT_SUCCESSOR),
                                   (QuerySourceProfile.TLS_LISTENER_COHORT, ReleaseKind.TLS_LISTENER_SUCCESSOR),
                                   (QuerySourceProfile.TLS_CREDENTIAL_COHORT, ReleaseKind.TLS_CREDENTIAL_SUCCESSOR),
-                                  (QuerySourceProfile.MATCHING_COHORT, ReleaseKind.MATCHING_SUCCESSOR)):
+                                  (QuerySourceProfile.MATCHING_COHORT, ReleaseKind.MATCHING_SUCCESSOR),
+                                  (QuerySourceProfile.SESSION_STARTUP_COHORT, ReleaseKind.SESSION_STARTUP_SUCCESSOR)):
             default_kind = query_release_kind(profile, None)
             self.assertIs(default_kind, expected)
             for kind in ReleaseKind:

@@ -26,6 +26,10 @@ use std::{
 };
 
 use async_trait::async_trait;
+use futures::{
+    future::{BoxFuture, Shared},
+    FutureExt,
+};
 use itertools::Itertools;
 use once_cell::sync::OnceCell;
 use tokio::sync::{watch, Semaphore};
@@ -42,7 +46,7 @@ use zenoh_config::{
 };
 #[cfg(feature = "unstable")]
 use zenoh_config::{wrappers::EntityGlobalId, GenericConfig};
-use zenoh_core::{zconfigurable, zread, Resolve, ResolveClosure, ResolveFuture, Wait};
+use zenoh_core::{zconfigurable, zread, Resolve, ResolveClosure, Wait};
 use zenoh_keyexpr::keyexpr_tree::{IKeyExprTree, IKeyExprTreeNode, KeBoxTree};
 use zenoh_protocol::{
     core::{
@@ -165,8 +169,9 @@ impl fmt::Debug for LinkEventsListenerState {
 }
 
 pub(crate) struct SessionState {
-    pub(crate) primitives: Option<Arc<dyn Primitives>>, // @TODO replace with MaybeUninit ??
-    pub(crate) expr_id_counter: AtomicExprId,           // @TODO: manage rollover and uniqueness
+    pub(crate) primitives: Option<Arc<dyn Primitives>>,
+    closing: Option<Shared<BoxFuture<'static, ()>>>,
+    pub(crate) expr_id_counter: AtomicExprId, // @TODO: manage rollover and uniqueness
     pub(crate) qid_counter: AtomicRequestId,
     pub(crate) local_resources: IntHashMap<ExprId, LocalResource>,
     pub(crate) remote_resources: IntHashMap<ExprId, Resource>,
@@ -199,6 +204,7 @@ impl SessionState {
     ) -> SessionState {
         SessionState {
             primitives: None,
+            closing: None,
             expr_id_counter: AtomicExprId::new(1), // Note: start at 1 because 0 is reserved for NO_RESOURCE
             qid_counter: AtomicRequestId::new(0),
             local_resources: IntHashMap::new(),
@@ -805,8 +811,15 @@ impl Clone for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.0.strong_counter.fetch_sub(1, Ordering::Relaxed) == 1 {
-            if let Err(error) = self.close().wait() {
+        if self.0.strong_counter.fetch_sub(1, Ordering::Relaxed) == 1 && !self.is_closed() {
+            if tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+                runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+            }) {
+                let session = self.downgrade();
+                zenoh_runtime::ZRuntime::Net.spawn(async move {
+                    session.close_inner(SessionCloseArgs::default()).await;
+                });
+            } else if let Err(error) = self.close().wait() {
                 tracing::error!(error)
             }
         }
@@ -957,6 +970,10 @@ impl Session {
     /// publish or query with the session or publishers will result in an error. Undeclaring an
     /// entity after session closing is a no-op. Session state can be checked with
     /// [`Session::is_closed`].
+    ///
+    /// Concurrent callers join the same cleanup. A callback that calls close
+    /// from its own destructor during session cleanup acknowledges the close
+    /// already in progress, allowing the destructor to return.
     ///
     /// Sessions are automatically closed when all their instances are dropped, same as `Arc`.
     /// You may still want to use this function to handle errors or close the session
@@ -1473,41 +1490,67 @@ impl Session {
 }
 
 impl Session {
-    #[allow(clippy::new_ret_no_self)]
-    pub(super) fn new(
+    pub(super) async fn open_owned(
         config: Config,
+        cancellation: tokio_util::sync::CancellationToken,
+        #[cfg(test)] observe: Option<
+            tokio::sync::oneshot::Sender<crate::net::runtime::WeakRuntime>,
+        >,
         #[cfg(feature = "shared-memory")] shm_clients: Option<Arc<ShmClientStorage>>,
         #[cfg(feature = "unstable")] timestamp_callback: Option<GetTimestampCallback>,
-    ) -> impl Resolve<ZResult<Session>> {
-        ResolveFuture::new(async move {
-            if !zenoh_config::Config::validate_queries_max_retained(config.0.queries_max_retained())
-            {
-                bail!("queries_max_retained exceeds Semaphore::MAX_PERMITS");
-            }
-            tracing::debug!("Config: {:?}", &config);
-            let aggregated_subscribers = config.0.aggregation().subscribers().clone();
-            let aggregated_publishers = config.0.aggregation().publishers().clone();
-            #[allow(unused_mut)] // Required for shared-memory
-            let mut runtime = RuntimeBuilder::new(config);
-            #[cfg(feature = "shared-memory")]
-            {
-                runtime = runtime.shm_clients(shm_clients);
-            }
-            #[cfg(feature = "unstable")]
-            {
-                runtime = runtime.timestamp_callback(timestamp_callback);
-            }
-            let mut runtime = runtime.build().await?;
+    ) -> ZResult<Session> {
+        if cancellation.is_cancelled() {
+            return Err(crate::session::SessionOpenCancelled.into());
+        }
+        if !zenoh_config::Config::validate_queries_max_retained(config.0.queries_max_retained()) {
+            bail!("queries_max_retained exceeds Semaphore::MAX_PERMITS");
+        }
+        tracing::debug!("Config: {:?}", &config);
+        let aggregated_subscribers = config.0.aggregation().subscribers().clone();
+        let aggregated_publishers = config.0.aggregation().publishers().clone();
+        #[allow(unused_mut)] // Required for shared-memory
+        let mut runtime = RuntimeBuilder::new(config);
+        #[cfg(feature = "shared-memory")]
+        {
+            runtime = runtime.shm_clients(shm_clients);
+        }
+        #[cfg(feature = "unstable")]
+        {
+            runtime = runtime.timestamp_callback(timestamp_callback);
+        }
+        let mut runtime = runtime.build().await?;
+        #[cfg(test)]
+        if let Some(observe) = observe {
+            let _ = observe.send(crate::net::runtime::Runtime::downgrade(&runtime));
+        }
 
-            let session = Self::init(
-                runtime.clone().into(),
-                aggregated_subscribers,
-                aggregated_publishers,
-            )
-            .await?;
-            runtime.start().await?;
-            Ok(session)
-        })
+        let session = match Self::init(
+            runtime.clone().into(),
+            aggregated_subscribers,
+            aggregated_publishers,
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                runtime.get_closee().close_inner(()).await;
+                return Err(error);
+            }
+        };
+        match runtime.start_session(&cancellation).await {
+            Ok(()) if !cancellation.is_cancelled() => Ok(session),
+            result => {
+                session.close_opening().await;
+                result?;
+                Err(crate::session::SessionOpenCancelled.into())
+            }
+        }
+    }
+
+    pub(super) async fn close_opening(&self) {
+        self.get_closee()
+            .close_inner(SessionCloseArgs::default())
+            .await;
     }
 
     pub(crate) fn runtime(&self) -> &GenericRuntime {
@@ -3744,53 +3787,94 @@ where
 #[derive(Default)]
 pub(crate) struct SessionCloseArgs {
     pub(crate) wait_callbacks: bool,
+    #[cfg(test)]
+    after_transition: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+tokio::task_local! {
+    static RETIRING_CALLBACKS: WeakSession;
+}
+
+impl SessionState {
+    fn take_callbacks(&mut self) -> impl FnOnce() + Send + 'static {
+        // Preserve drop order outside the lock, including matching senders
+        // before subscriber callbacks. All future deliveries see the empty maps.
+        let retired = (
+            std::mem::take(&mut self.link_events_listeners),
+            std::mem::take(&mut self.transport_events_listeners),
+            std::mem::take(&mut self.matching_listeners),
+            std::mem::take(&mut self.queries),
+            std::mem::take(&mut self.remote_resources),
+            std::mem::take(&mut self.local_resources),
+            std::mem::take(&mut self.liveliness_subscribers),
+            std::mem::take(&mut self.subscribers),
+            std::mem::take(&mut self.queryables),
+        );
+        move || drop(retired)
+    }
 }
 
 #[async_trait]
 impl Closee for WeakSession {
     type CloseArgs = SessionCloseArgs;
-    #[allow(unused_variables)] // SessionCloseArgs are only required for wait until callback execution ends under unstable
+
+    fn is_reentrant(&self) -> bool {
+        RETIRING_CALLBACKS
+            .try_with(|owner| Arc::ptr_eq(&owner.0, &self.0))
+            .unwrap_or(false)
+    }
+
     async fn close_inner(&self, close_args: SessionCloseArgs) {
-        let primitives = zwrite!(self.0.state).primitives.take();
-
-        // defer the cleanup of internal data structures by taking them out of the locked state
-        // this is needed because callbacks may contain entities which need to acquire the
-        // lock to be dropped, so callback must be dropped without the lock held
-        // Do this step before closing runtime and transport to prevent new callbacks from being called
-        // while closing
-        {
+        let (closing, retirement) = {
             let mut state = zwrite!(self.0.state);
-            let _queryables = std::mem::take(&mut state.queryables);
-            let _subscribers = std::mem::take(&mut state.subscribers);
-            let _liveliness_subscribers = std::mem::take(&mut state.liveliness_subscribers);
-            let _local_resources = std::mem::take(&mut state.local_resources);
-            let _remote_resources = std::mem::take(&mut state.remote_resources);
-            let _queries = std::mem::take(&mut state.queries);
-            let _matching_listeners = std::mem::take(&mut state.matching_listeners);
-            let _transport_event_listeners = std::mem::take(&mut state.transport_events_listeners);
-            let _link_event_listeners = std::mem::take(&mut state.link_events_listeners);
-            drop(state);
-        }
-        // after this point, no callbacks can be present in session anymore,
-        // since all existing ones have been dropped and no new ones can be created since primitives have been taken out of session state
-
-        if close_args.wait_callbacks {
-            self.0.callbacks_drop_sync_group.wait_async().await;
-        }
-
-        let Some(primitives) = primitives else {
-            return;
+            let retirement = state.primitives.take().map(|primitives| {
+                let callbacks = state.take_callbacks();
+                let (finished, retired) = tokio::sync::oneshot::channel();
+                let owner = self.clone();
+                state.closing = Some(
+                    async move {
+                        // Even an unwinding destructor releases its sender. The shared
+                        // native cleanup is independent of any user destructor panic.
+                        let _ = retired.await;
+                        if close_args.wait_callbacks {
+                            owner.0.callbacks_drop_sync_group.wait_async().await;
+                        }
+                        owner.0.task_controller.terminate_all_async().await;
+                        if let Some(runtime) = owner.0.runtime.static_runtime() {
+                            info!(zid = %runtime.zid(), "close session");
+                            runtime.get_closee().close_inner(()).await;
+                        } else {
+                            primitives.send_close();
+                        }
+                    }
+                    .boxed()
+                    .shared(),
+                );
+                (callbacks, finished)
+            });
+            (state.closing.clone(), retirement)
         };
 
-        if let Some(r) = self.0.runtime.static_runtime() {
-            // session created by plugins never have a copy of static_runtime, so the code below will run only inside zenohd
-            info!(zid = %self.zid(), "close session");
-            self.0.task_controller.terminate_all_async().await;
-            let closee = r.get_closee();
-            closee.close_inner(()).await;
-        } else {
-            self.0.task_controller.terminate_all_async().await;
-            primitives.send_close();
+        #[cfg(test)]
+        if let Some(observe) = close_args.after_transition {
+            observe();
+        }
+        let first = retirement.is_some();
+        let panic = retirement.and_then(|(callbacks, finished)| {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                RETIRING_CALLBACKS.sync_scope(self.clone(), callbacks);
+            }));
+            let _ = finished.send(());
+            outcome.err()
+        });
+        if let Some(closing) = closing {
+            closing.await;
+        }
+        if !first && close_args.wait_callbacks {
+            self.0.callbacks_drop_sync_group.wait_async().await;
+        }
+        if let Some(panic) = panic {
+            std::panic::resume_unwind(panic);
         }
     }
 }
@@ -3800,6 +3884,179 @@ impl Closeable for Session {
 
     fn get_closee(&self) -> Self::TClosee {
         self.downgrade()
+    }
+}
+
+#[cfg(all(test, feature = "transport_tls"))]
+mod close_observers {
+    use super::{
+        tls_configuration, Closee, MatchingStatusType, Primitives, Session, SessionCloseArgs,
+    };
+    use crate::{
+        handlers::{CallbackDrop, FifoChannel, IntoHandler},
+        key_expr::KeyExpr,
+        matching::MatchingStatus,
+        sample::Locality,
+    };
+    use std::{future::IntoFuture, sync::mpsc, time::Duration};
+    use tokio::{sync::oneshot, time::timeout};
+    use zenoh_config::WhatAmI;
+    use zenoh_core::Wait;
+    use zenoh_protocol::{core::Reliability, network::Push};
+
+    fn on_listener_drop(session: &Session, close: impl FnOnce() + Send + Sync + 'static) {
+        let mut close = Some(close);
+        let (callback, ()) = CallbackDrop {
+            callback: |_: MatchingStatus| {},
+            drop: move || close.take().unwrap()(),
+        }
+        .into_handler();
+        let listener = session
+            .declare_matches_listener_inner(
+                &KeyExpr::try_from("close/observers").unwrap(),
+                Locality::SessionLocal,
+                MatchingStatusType::Subscribers,
+                callback,
+                None,
+            )
+            .unwrap();
+        drop(listener);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_closed_router_can_be_dropped_on_the_callers_thread() {
+        let mut config = tls_configuration();
+        config.set_mode(Some(WhatAmI::Router)).unwrap();
+        let session = crate::open(config).start().await.unwrap();
+        session.close().await.unwrap();
+        drop(session);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn closed_session_cannot_accept_another_publication() {
+        let session = crate::open(tls_configuration()).start().await.unwrap();
+        let subscriber = session
+            .declare_subscriber("close/publication")
+            .with(FifoChannel::new(1))
+            .await
+            .unwrap();
+        let target = session.downgrade();
+        let deliver = move || {
+            let mut push = Push::from(vec![42]);
+            push.wire_expr = "close/publication".into();
+            target.send_push_consume(&mut push, Reliability::default(), false);
+        };
+        deliver();
+        assert!(subscriber.try_recv().unwrap().is_some());
+        let closed = session.clone();
+        let observer = subscriber.handler().clone();
+        session
+            .downgrade()
+            .close_inner(SessionCloseArgs {
+                wait_callbacks: false,
+                after_transition: Some(Box::new(move || {
+                    assert!(closed.is_closed());
+                    deliver();
+                    assert!(observer.try_recv().unwrap().is_none());
+                })),
+            })
+            .await;
+        assert!(subscriber.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_panicking_destructor_preserves_native_close_and_retry() {
+        let mut config = tls_configuration();
+        config
+            .listen
+            .endpoints
+            .set(vec!["tls/127.0.0.1:0".parse().unwrap()])
+            .unwrap();
+        let session = crate::open(config).start().await.unwrap();
+        let address = session.runtime().static_runtime().unwrap().get_locators()[0]
+            .address()
+            .as_str()
+            .parse::<std::net::SocketAddr>()
+            .unwrap();
+        assert_eq!(
+            std::net::TcpListener::bind(address).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        on_listener_drop(&session, || panic!("test callback destructor"));
+        let error = session.close().await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<tokio::task::JoinError>()
+                .is_some_and(tokio::task::JoinError::is_panic),
+            "{error}"
+        );
+        timeout(Duration::from_secs(3), session.close().into_future())
+            .await
+            .unwrap()
+            .unwrap();
+        let _rebound = std::net::TcpListener::bind(address).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn two_callback_destructors_can_close_their_own_session() {
+        let session = crate::open(tls_configuration()).start().await.unwrap();
+        let (report, reports) = mpsc::channel();
+        for _ in 0..2 {
+            let closing = session.clone();
+            let report = report.clone();
+            on_listener_drop(&session, move || {
+                report.send(closing.close().wait()).unwrap();
+            });
+        }
+        timeout(Duration::from_secs(3), session.close().into_future())
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..2 {
+            reports.try_recv().unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn another_close_waits_until_the_subscriber_channel_is_retired() {
+        let session = crate::open(tls_configuration()).start().await.unwrap();
+        let subscriber = session
+            .declare_subscriber("close/channel")
+            .with(FifoChannel::new(1))
+            .await
+            .unwrap();
+        let (entered, inside_callback) = oneshot::channel();
+        let (release, held) = mpsc::sync_channel(1);
+        let held = std::sync::Mutex::new(held);
+        on_listener_drop(&session, move || {
+            entered.send(()).unwrap();
+            tokio::task::block_in_place(|| {
+                held.into_inner()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+            });
+        });
+        let original = tokio::spawn(session.close().into_future());
+        timeout(Duration::from_secs(3), inside_callback)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(subscriber.try_recv(), Ok(None)));
+        let retry = session.close().into_future();
+        tokio::pin!(retry);
+        let early = timeout(Duration::from_millis(100), &mut retry).await;
+        release.send(()).unwrap();
+        assert!(
+            early.is_err(),
+            "another caller observed close while the subscriber was still live"
+        );
+        timeout(Duration::from_secs(3), retry)
+            .await
+            .unwrap()
+            .unwrap();
+        original.await.unwrap().unwrap();
+        assert!(subscriber.try_recv().is_err());
     }
 }
 
@@ -5551,7 +5808,7 @@ mod tls_connections {
     use tokio::sync::Semaphore;
     use zenoh_config::{Config, WhatAmI};
 
-    use super::unicast_receive_budget::tls_configuration;
+    use super::tls_configuration;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn oversized_tls_connection_limit_refuses_startup() {
@@ -5649,55 +5906,52 @@ mod tls_connections {
     }
 }
 
+#[cfg(all(test, feature = "transport_tls"))]
+pub(crate) fn tls_configuration() -> zenoh_config::Config {
+    let mut config = zenoh_config::Config::default();
+    config.set_mode(Some(zenoh_config::WhatAmI::Peer)).unwrap();
+    config.scouting.multicast.set_enabled(Some(false)).unwrap();
+    config.scouting.gossip.set_enabled(Some(false)).unwrap();
+    config.listen.endpoints.set(Vec::new()).unwrap();
+    config.connect.endpoints.set(Vec::new()).unwrap();
+    config
+        .set_queries_max_retained(std::num::NonZeroUsize::new(2))
+        .unwrap();
+    let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/declaration-pressure");
+    for (field, file) in [
+        ("root_ca_certificate", "root-ca.pem"),
+        ("listen_certificate", "localhost-certificate.pem"),
+        ("listen_private_key", "localhost-private-key.pem"),
+        ("connect_certificate", "localhost-certificate.pem"),
+        ("connect_private_key", "localhost-private-key.pem"),
+    ] {
+        config
+            .insert_json5(
+                &format!("transport/link/tls/{field}"),
+                &serde_json::to_string(&fixtures.join(file)).unwrap(),
+            )
+            .unwrap();
+    }
+    config
+        .insert_json5("transport/link/tls/enable_mtls", "true")
+        .unwrap();
+    config
+        .insert_json5("transport/link/tls/verify_name_on_connect", "true")
+        .unwrap();
+    config
+        .insert_json5("transport/link/tls/use_public_pki", "false")
+        .unwrap();
+    config
+}
+
 #[cfg(all(test, feature = "transport_tls", feature = "unstable"))]
 mod unicast_receive_budget {
-    use std::{
-        num::{NonZeroU32, NonZeroUsize},
-        path::PathBuf,
-        time::Duration,
-    };
+    use std::{num::NonZeroU32, time::Duration};
 
-    use zenoh_config::{Config, WhatAmI};
+    use super::tls_configuration;
 
     use crate::{handlers::FifoChannel, query::ConsolidationMode, sample::Locality};
-
-    pub(super) fn tls_configuration() -> Config {
-        let mut config = Config::default();
-        config.set_mode(Some(WhatAmI::Peer)).unwrap();
-        config.scouting.multicast.set_enabled(Some(false)).unwrap();
-        config.scouting.gossip.set_enabled(Some(false)).unwrap();
-        config.listen.endpoints.set(Vec::new()).unwrap();
-        config.connect.endpoints.set(Vec::new()).unwrap();
-        config
-            .set_queries_max_retained(NonZeroUsize::new(2))
-            .unwrap();
-        let fixtures =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/declaration-pressure");
-        for (field, file) in [
-            ("root_ca_certificate", "root-ca.pem"),
-            ("listen_certificate", "localhost-certificate.pem"),
-            ("listen_private_key", "localhost-private-key.pem"),
-            ("connect_certificate", "localhost-certificate.pem"),
-            ("connect_private_key", "localhost-private-key.pem"),
-        ] {
-            config
-                .insert_json5(
-                    &format!("transport/link/tls/{field}"),
-                    &serde_json::to_string(&fixtures.join(file)).unwrap(),
-                )
-                .unwrap();
-        }
-        config
-            .insert_json5("transport/link/tls/enable_mtls", "true")
-            .unwrap();
-        config
-            .insert_json5("transport/link/tls/verify_name_on_connect", "true")
-            .unwrap();
-        config
-            .insert_json5("transport/link/tls/use_public_pki", "false")
-            .unwrap();
-        config
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn tls_receive_budget_refuses_unsupported_transport_mode() {

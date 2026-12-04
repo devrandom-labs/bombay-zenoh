@@ -29,7 +29,7 @@ use tokio::{
     sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, TryAcquireError},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use x509_parser::prelude::{FromDer, X509Certificate};
 use zenoh_core::{bail, zasynclock};
 use zenoh_link_commons::{
@@ -45,7 +45,10 @@ use zenoh_protocol::{
 use zenoh_result::{zerror, ZResult};
 
 use crate::{
-    utils::{get_tls_addr, get_tls_host, get_tls_server_name, TlsClientConfig, TlsServerConfig},
+    utils::{
+        get_tls_addr, get_tls_host, get_tls_server_name, TlsClientConfig, TlsResources,
+        TlsServerConfig,
+    },
     TLS_ACCEPT_THROTTLE_TIME, TLS_DEFAULT_MTU, TLS_LINGER_TIMEOUT, TLS_LOCATOR_PREFIX,
 };
 
@@ -279,6 +282,7 @@ impl fmt::Debug for LinkUnicastTls {
 pub struct LinkManagerUnicastTls {
     manager: NewLinkChannelSender,
     listeners: ListenersUnicastIP,
+    blocking_tasks: TaskTracker,
     connections: Option<Arc<Semaphore>>,
 }
 
@@ -296,7 +300,21 @@ impl LinkManagerUnicastTls {
         Self {
             manager,
             listeners: ListenersUnicastIP::new(),
+            blocking_tasks: TaskTracker::new(),
             connections: None,
+        }
+    }
+
+    /// Track credential reads and hostname lookups until they finish.
+    pub fn with_blocking_tasks(mut self, tasks: TaskTracker) -> Self {
+        self.blocking_tasks = tasks;
+        self
+    }
+
+    fn resources(&self, permit: Option<OwnedSemaphorePermit>) -> TlsResources {
+        TlsResources {
+            permit,
+            tasks: self.blocking_tasks.clone(),
         }
     }
 
@@ -323,12 +341,12 @@ fn reserve_connection(
 #[async_trait]
 impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
     async fn new_link(&self, endpoint: EndPoint) -> ZResult<LinkUnicast> {
-        let mut connection = reserve_connection(self.connections.as_ref())?;
+        let mut connection = self.resources(reserve_connection(self.connections.as_ref())?);
         let epaddr = endpoint.address();
         let epconf = endpoint.config();
 
         let server_name = get_tls_server_name(&epaddr)?;
-        let addr = get_tls_addr(&epaddr).await?;
+        let addr = get_tls_addr(&epaddr, &mut connection).await?;
 
         // if both `iface`, and `bind` are present, return error
         if let (Some(_), Some(_)) = (epconf.get(BIND_INTERFACE), epconf.get(BIND_SOCKET)) {
@@ -396,7 +414,7 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
                 dst_addr,
                 auth_identifier.into(),
                 expiration_manager,
-                connection,
+                connection.permit,
             )
         });
 
@@ -407,11 +425,12 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
         let epaddr = endpoint.address();
         let epconf = endpoint.config();
 
-        let addr = get_tls_addr(&epaddr).await?;
+        let mut resources = self.resources(None);
+        let addr = get_tls_addr(&epaddr, &mut resources).await?;
         let host = get_tls_host(&epaddr)?;
 
         // Initialize TlsConfig
-        let tls_server_config = TlsServerConfig::new(&epconf)
+        let tls_server_config = TlsServerConfig::new(&epconf, &mut resources)
             .await
             .map_err(|e| zerror!(e => "Cannot configure TLS listener on {addr}"))?;
 
@@ -470,7 +489,7 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
             return closed;
         }
         let epaddr = endpoint.address();
-        let addr = get_tls_addr(&epaddr).await?;
+        let addr = get_tls_addr(&epaddr, &mut self.resources(None)).await?;
         self.listeners.del_listener(addr).await
     }
 

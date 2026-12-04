@@ -46,6 +46,7 @@ class QuerySourceProfile(enum.Enum):
     TLS_LISTENER_COHORT = "tls-listener-cohort"
     TLS_CREDENTIAL_COHORT = "tls-credential-cohort"
     MATCHING_COHORT = "matching-cohort"
+    SESSION_STARTUP_COHORT = "session-startup-cohort"
 
 
 def query_release_kind(source_profile, selected_kind):
@@ -55,7 +56,7 @@ def query_release_kind(source_profile, selected_kind):
                                      ReleaseKind.TLS_INGRESS_SUCCESSOR, ReleaseKind.RECEIVE_BUDGET_SUCCESSOR,
                                      ReleaseKind.TLS_LIFETIME_SUCCESSOR, ReleaseKind.TLS_TRANSMIT_SUCCESSOR,
                                      ReleaseKind.TLS_LISTENER_SUCCESSOR, ReleaseKind.TLS_CREDENTIAL_SUCCESSOR,
-                                     ReleaseKind.MATCHING_SUCCESSOR),
+                                     ReleaseKind.MATCHING_SUCCESSOR, ReleaseKind.SESSION_STARTUP_SUCCESSOR),
         QuerySourceProfile.CONFIGURATION_COHORT: (ReleaseKind.CONFIGURATION_SUCCESSOR,),
         QuerySourceProfile.TLS_SECURITY_COHORT: (ReleaseKind.TLS_SECURITY_SUCCESSOR,),
         QuerySourceProfile.TLS_INGRESS_COHORT: (ReleaseKind.TLS_INGRESS_SUCCESSOR,),
@@ -65,6 +66,7 @@ def query_release_kind(source_profile, selected_kind):
         QuerySourceProfile.TLS_LISTENER_COHORT: (ReleaseKind.TLS_LISTENER_SUCCESSOR,),
         QuerySourceProfile.TLS_CREDENTIAL_COHORT: (ReleaseKind.TLS_CREDENTIAL_SUCCESSOR,),
         QuerySourceProfile.MATCHING_COHORT: (ReleaseKind.MATCHING_SUCCESSOR,),
+        QuerySourceProfile.SESSION_STARTUP_COHORT: (ReleaseKind.SESSION_STARTUP_SUCCESSOR,),
     }
     kind = allowed[source_profile][-1] if selected_kind is None else selected_kind
     assert kind in allowed[source_profile], "query source profile and release kind conflict"
@@ -175,8 +177,30 @@ def main():
             verify_candidate_lock(archive_custody["Cargo.lock"], tomllib.loads((source / "Cargo.lock").read_text()), candidates, release_kind)
             verify_query_profile(json.loads(resolved.stdout), manifest, candidates=candidates, release_kind=release_kind)
             execution_custody["Cargo.lock"] = (source / "Cargo.lock").read_bytes()
+        default_tests = QUERY_TESTS
+        if release_kind is ReleaseKind.SESSION_STARTUP_SUCCESSOR:
+            default_tests += (
+                "api::builders::session::startup::cancel_joins_bound_listener_and_retry_workers",
+                "api::builders::session::startup::dropping_pending_opening_releases_the_listener",
+                "api::builders::session::startup::committed_success_survives_late_cancellation",
+                "api::builders::session::startup::dropping_unclaimed_success_runs_close_on_sdk_executor",
+                "api::builders::session::startup::dropping_a_live_session_releases_its_listener",
+                "api::builders::session::startup::synchronous_wait_and_native_refusal_keep_their_results",
+                "api::builders::session::startup::legacy_invalid_configuration_is_returned_before_entering_executor",
+                "api::builders::session::startup::cancellation_joins_credential_reader_after_native_timeout",
+                "api::builders::session::startup::cancelling_listener_retry_skips_the_next_peer",
+                "api::builders::close::tests::close_deadline_keeps_native_teardown_owned",
+                "api::session::close_observers::another_close_waits_until_the_subscriber_channel_is_retired",
+                "api::session::close_observers::a_panicking_destructor_preserves_native_close_and_retry",
+                "api::session::close_observers::closed_session_cannot_accept_another_publication",
+                "api::session::close_observers::a_closed_router_can_be_dropped_on_the_callers_thread",
+                "net::routing::hat::router::retirement::queued_recomputation_does_not_retain_closed_router_tables",
+                "api::session::close_observers::two_callback_destructors_can_close_their_own_session",
+                "net::runtime::orchestrator::tests::first_discovered_peer_completes_while_another_interface_is_busy",
+                "net::runtime::orchestrator::tests::cancelled_discovery_skips_remaining_advertised_addresses",
+            )
         for profile_prefix, features, feature_arguments, query_tests in (
-            ("", ("default", "transport_tls"), [], QUERY_TESTS),
+            ("", ("default", "transport_tls"), [], default_tests),
             ("maintainer-", ("test", "transport_tls"), ["--no-default-features", "--features", "transport_tls,test"], ROUTED_QUERY_TESTS),
         ):
             arguments = ["cargo", "metadata", "--manifest-path", str(manifest), "--locked", "--format-version", "1"] + feature_arguments + candidate_arguments

@@ -704,6 +704,7 @@ pub struct TransportManager {
     pub(crate) unicast_receive: Option<Arc<ReceiveBudget>>,
     #[cfg(feature = "transport_tls")]
     pub(crate) tls_connections: Option<Arc<Semaphore>>,
+    pub(crate) blocking_tasks: tokio_util::task::TaskTracker,
     pub(crate) prng: Arc<AsyncMutex<PseudoRng>>,
     pub(crate) cipher: Arc<BlockCipher>,
     pub(crate) locator_inspector: zenoh_link::LocatorInspector,
@@ -711,6 +712,7 @@ pub struct TransportManager {
     #[cfg(feature = "stats")]
     pub(crate) stats: zenoh_stats::StatsRegistry,
     pub(crate) task_controller: TaskController,
+    closed: Arc<tokio::sync::OnceCell<()>>,
 }
 
 impl TransportManager {
@@ -770,6 +772,11 @@ impl TransportManager {
             tls_connections: params
                 .tls_connection_limit
                 .map(|limit| Arc::new(Semaphore::new(limit.get()))),
+            blocking_tasks: {
+                let tasks = tokio_util::task::TaskTracker::new();
+                tasks.close();
+                tasks
+            },
             prng: Arc::new(AsyncMutex::new(prng)),
             cipher: Arc::new(cipher),
             locator_inspector: Default::default(),
@@ -777,6 +784,7 @@ impl TransportManager {
             #[cfg(feature = "stats")]
             stats,
             task_controller: TaskController::default(),
+            closed: Arc::default(),
         };
 
         // @TODO: this should be moved into the unicast module
@@ -820,9 +828,24 @@ impl TransportManager {
     }
 
     pub async fn close(&self) {
-        self.close_unicast().await;
-        self.close_multicast().await;
-        self.task_controller.terminate_all_async().await;
+        // A caller's deadline may expire while a previously admitted peer is
+        // being established. Keep its teardown owned by the native runtime.
+        let manager = self.clone();
+        zenoh_runtime::ZRuntime::Net
+            .spawn(async move {
+                manager
+                    .closed
+                    .get_or_init(|| async {
+                        manager.close_unicast_listeners().await;
+                        manager.task_controller.terminate_all_async().await;
+                        manager.close_unicast_transports().await;
+                        manager.close_multicast().await;
+                        manager.blocking_tasks.wait().await;
+                    })
+                    .await;
+            })
+            .await
+            .expect("native transport close task failed");
     }
 
     /*************************************/

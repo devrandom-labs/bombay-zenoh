@@ -11,6 +11,14 @@ existing session API remain available. Other transports, SHM, compression,
 multiple links, separate password/RSA authentication, plugins, statistics and
 additional task tracing are excluded Cargo options.
 
+SDK `1.11.0` adds `zenoh::open(config).start()` for a caller that must
+remain responsive during startup. Keep the returned `SessionOpening` and
+await it for the session or native error. To stop, call `cancel()` and
+await the same opening. A cancellation result means teardown has joined.
+A session that already opened is returned to its owner. Dropping an
+unclaimed opening leaves cleanup running on the SDK executor. Existing
+`.await` and `.wait()` calls keep their synchronous behavior.
+
 The existing `internal`, `internal_config`, `unstable` and `test` flags are
 retained maintainer interfaces. Cargo consumers can enable them, but they are
 unsupported for ordinary Bombay applications.

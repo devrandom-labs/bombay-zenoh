@@ -89,6 +89,9 @@ impl<TCloseable: Closeable> Resolvable for CloseBuilder<TCloseable> {
 
 impl<TCloseable: Closeable> Wait for CloseBuilder<TCloseable> {
     fn wait(self) -> Self::To {
+        if self.closee.is_reentrant() {
+            return Ok(());
+        }
         let future = self.into_future();
         match tokio::runtime::Handle::try_current() {
             Ok(_) => {
@@ -128,11 +131,17 @@ impl<TCloseable: Closeable> IntoFuture for CloseBuilder<TCloseable> {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(
             async move {
-                if tokio::time::timeout(self.timeout, self.closee.close_inner(self.close_args))
-                    .await
-                    .is_err()
-                {
-                    bail!("close operation timed out!")
+                if self.closee.is_reentrant() {
+                    return Ok(());
+                }
+                // A caller's deadline bounds observation. Native teardown keeps its
+                // owner even if this future is dropped while a callback is running.
+                let close = ZRuntime::Net.spawn(async move {
+                    self.closee.close_inner(self.close_args).await;
+                });
+                match tokio::time::timeout(self.timeout, close).await {
+                    Ok(result) => result?,
+                    Err(_) => bail!("close operation timed out!"),
                 }
                 Ok(())
             }
@@ -250,6 +259,9 @@ impl<TOutput: Send + 'static> IntoFuture for NolocalJoinHandle<TOutput> {
 #[async_trait]
 pub(crate) trait Closee: Send + Sync + 'static {
     type CloseArgs: Default + Send + Sync;
+    fn is_reentrant(&self) -> bool {
+        false
+    }
     async fn close_inner(&self, close_arg: Self::CloseArgs);
 }
 
@@ -264,5 +276,65 @@ impl CloseBuilder<crate::Session> {
     pub fn wait_callbacks(mut self) -> Self {
         self.close_args.wait_callbacks = true;
         self
+    }
+}
+
+#[cfg(all(test, feature = "transport_tls"))]
+mod tests {
+    use crate::api::session::tls_configuration;
+    use std::{
+        io::ErrorKind,
+        net::{SocketAddr, TcpListener},
+        time::Duration,
+    };
+    use tokio::{sync::oneshot, task::yield_now, time::timeout};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn close_deadline_keeps_native_teardown_owned() {
+        let mut config = tls_configuration();
+        config
+            .listen
+            .endpoints
+            .set(vec!["tls/127.0.0.1:0".parse().unwrap()])
+            .unwrap();
+        let session = crate::open(config).start().await.unwrap();
+        let runtime = session.runtime().static_runtime().unwrap();
+        let address = runtime.get_locators()[0]
+            .address()
+            .as_str()
+            .parse::<SocketAddr>()
+            .unwrap();
+        let (release, held) = oneshot::channel::<()>();
+        let native_task = runtime.spawn(held);
+        let mut close = session.close();
+        close.timeout = Duration::from_millis(40);
+        let error = close.await.unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert_eq!(
+            TcpListener::bind(address).unwrap_err().kind(),
+            ErrorKind::AddrInUse
+        );
+        let retry = std::future::IntoFuture::into_future(session.close());
+        tokio::pin!(retry);
+        assert!(timeout(Duration::from_millis(40), &mut retry)
+            .await
+            .is_err());
+        drop(release);
+        native_task.await.unwrap().unwrap_err();
+        timeout(Duration::from_secs(5), retry)
+            .await
+            .unwrap()
+            .unwrap();
+        let _rebound = timeout(Duration::from_secs(5), async {
+            loop {
+                match TcpListener::bind(address) {
+                    Ok(listener) => break listener,
+                    Err(error) if error.kind() == ErrorKind::AddrInUse => yield_now().await,
+                    Err(error) => panic!("unexpected listener error: {error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 }

@@ -71,11 +71,15 @@ impl TransportEventHandler for SHRouterOpenClose {
 }
 
 // Transport Handler for the client
-struct SHClientOpenClose {}
+struct SHClientOpenClose {
+    callback: Arc<dyn TransportPeerEventHandler>,
+}
 
 impl SHClientOpenClose {
     fn new() -> Self {
-        Self {}
+        Self {
+            callback: Arc::new(DummyTransportPeerEventHandler),
+        }
     }
 }
 
@@ -85,7 +89,7 @@ impl TransportEventHandler for SHClientOpenClose {
         _peer: TransportPeer,
         _transport: TransportUnicast,
     ) -> ZResult<Arc<dyn TransportPeerEventHandler>> {
-        Ok(Arc::new(DummyTransportPeerEventHandler))
+        Ok(self.callback.clone())
     }
 
     fn new_multicast(
@@ -559,11 +563,27 @@ async fn openclose_lowlatency_transport(endpoint: &EndPoint) {
 
 #[cfg(any(feature = "transport_tls", feature = "transport_quic"))]
 async fn openclose_universal_transport_tls(
-    mut endpoint: EndPoint,
+    endpoint: EndPoint,
     with_certificate_common_name: bool,
     with_mtls: bool,
     use_public_pki: bool,
 ) {
+    let (listen, connect) = tls_endpoints(
+        endpoint,
+        with_certificate_common_name,
+        with_mtls,
+        use_public_pki,
+    );
+    openclose_transport(&listen, &connect, false).await;
+}
+
+#[cfg(any(feature = "transport_tls", feature = "transport_quic"))]
+fn tls_endpoints(
+    mut endpoint: EndPoint,
+    with_certificate_common_name: bool,
+    with_mtls: bool,
+    use_public_pki: bool,
+) -> (EndPoint, EndPoint) {
     use zenoh_link_commons::tls::config::*;
 
     zenoh_util::init_log_from_env_or("error");
@@ -618,7 +638,7 @@ async fn openclose_universal_transport_tls(
             .unwrap();
     }
 
-    openclose_transport(&listen_endpoint, &connect_endpoint, false).await;
+    (listen_endpoint, connect_endpoint)
 }
 
 #[cfg(feature = "transport_tcp")]
@@ -750,6 +770,87 @@ async fn openclose_tls_only_with_mtls_and_no_public_pki() {
         .parse()
         .unwrap();
     openclose_universal_transport_tls(endpoint, false, true, false).await;
+}
+
+#[cfg(feature = "transport_tls")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_releases_listener_and_retires_an_admitted_peer_after_waiter_drop() {
+    let (admitted, admitting) = flume::bounded(1);
+    let (release, released) = flume::bounded(1);
+    let server = TransportManager::builder()
+        .bound_callback(move |peer| {
+            // Hold the local decision after mutual TLS and before OpenAck.
+            let address = peer.links[0]
+                .src
+                .address()
+                .as_str()
+                .parse::<std::net::SocketAddr>()?;
+            admitted.send(address)?;
+            tokio::task::block_in_place(|| released.recv_timeout(TIMEOUT))?;
+            Ok(None)
+        })
+        .build_test(Arc::new(SHRouterOpenClose))
+        .unwrap();
+    let client = TransportManager::builder()
+        .build_test(Arc::new(SHClientOpenClose::new()))
+        .unwrap();
+    let (listen, mut connect) =
+        tls_endpoints("tls/localhost:0".parse().unwrap(), false, true, false);
+    let locator = server.add_listener(listen).await.unwrap();
+    connect
+        .address_mut()
+        .set(locator.address().as_str())
+        .unwrap();
+    let opening = tokio::spawn({
+        let client = client.clone();
+        async move { client.open_transport_unicast(connect).await }
+    });
+    let address = ztimeout!(admitting.recv_async()).unwrap();
+    let socket = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()
+    } else {
+        tokio::net::TcpSocket::new_v6()
+    }
+    .unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    let occupied = socket.bind(address).unwrap_err();
+    assert_eq!(occupied.kind(), std::io::ErrorKind::AddrInUse);
+
+    let closing = tokio::spawn({
+        let server = server.clone();
+        async move { server.close().await }
+    });
+    tokio::time::timeout(TIMEOUT_EXPECTED, async {
+        loop {
+            match socket.bind(address) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(SLEEP).await
+                }
+                Err(e) => panic!("listener rebind failed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("close releases the registered listener before the local decision returns");
+    let rebound = socket.listen(1).unwrap();
+    assert!(!closing.is_finished());
+    closing.abort();
+    let cancelled = closing.await.unwrap_err();
+    assert!(cancelled.is_cancelled());
+    release.send(()).unwrap();
+    let _peer = ztimeout!(opening).unwrap().unwrap();
+    tokio::time::timeout(TIMEOUT_EXPECTED, async {
+        while !server.get_transports_unicast().await.is_empty()
+            || !client.get_transports_unicast().await.is_empty()
+        {
+            tokio::time::sleep(SLEEP).await;
+        }
+    })
+    .await
+    .expect("the original close retires the admitted peer after its waiter is gone");
+    drop(rebound);
+    client.close().await;
 }
 
 #[cfg(feature = "transport_tls")]
@@ -1266,4 +1367,80 @@ WbTOA/3LtgGrXHq9LzGrHv1JAiBdLXw1r42i5Ttsa6yYDNFHde2MQaIlPhToOkta
 IEGASQ==
 -----END CERTIFICATE-----";
     (SERVER_CA_NO_CN, SERVER_CERT_NO_CN, SERVER_KEY_NO_CN)
+}
+
+#[cfg(feature = "transport_tls")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_joins_link_notification_after_open_deadline() {
+    struct HeldLink {
+        entered: flume::Sender<()>,
+        released: flume::Receiver<()>,
+        retired: flume::Sender<()>,
+    }
+
+    impl TransportPeerEventHandler for HeldLink {
+        fn new_link(&self, _link: zenoh_link::Link) {
+            self.entered.send(()).unwrap();
+            self.released.recv_timeout(TIMEOUT).unwrap();
+        }
+        fn handle_message(&self, _: zenoh_protocol::network::NetworkMessageMut) -> ZResult<()> {
+            Ok(())
+        }
+        fn del_link(&self, _: zenoh_link::Link) {}
+        fn closed(&self) {
+            let _ = self.retired.try_send(());
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let server = TransportManager::builder()
+        .build_test(Arc::new(SHRouterOpenClose))
+        .unwrap();
+    let (entered, arrival) = flume::bounded(1);
+    let (release, released) = flume::bounded(1);
+    let (retired, retirement) = flume::bounded(1);
+    let client = TransportManager::builder()
+        .unicast(TransportManager::config_unicast().open_timeout(Duration::from_secs(2)))
+        .build_test(Arc::new(SHClientOpenClose {
+            callback: Arc::new(HeldLink {
+                entered,
+                released,
+                retired,
+            }),
+        }))
+        .unwrap();
+    let (listen, mut connect) =
+        tls_endpoints("tls/localhost:0".parse().unwrap(), false, true, false);
+    let locator = ztimeout!(server.add_listener(listen)).unwrap();
+    connect
+        .address_mut()
+        .set(locator.address().as_str())
+        .unwrap();
+    let opening = tokio::spawn({
+        let client = client.clone();
+        async move { client.open_transport_unicast(connect).await }
+    });
+    ztimeout_expected!(arrival.recv_async()).unwrap();
+    let deadline = ztimeout_expected!(opening).unwrap().unwrap_err();
+    assert!(
+        deadline.to_string().contains("deadline has elapsed"),
+        "{deadline}"
+    );
+
+    let mut closing = tokio::spawn(async move { client.close().await });
+    ztimeout_expected!(retirement.recv_async()).unwrap();
+    let returned_while_held = tokio::time::timeout(Duration::from_millis(350), &mut closing)
+        .await
+        .is_ok();
+    release.send(()).unwrap();
+    if !returned_while_held {
+        ztimeout_expected!(closing).unwrap();
+    }
+    ztimeout_expected!(server.close());
+    assert!(
+        !returned_while_held,
+        "native close returned while the link notification was still executing"
+    );
 }

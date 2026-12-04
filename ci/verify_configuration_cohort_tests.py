@@ -34,7 +34,7 @@ class ConfigurationCohortEvidence(unittest.TestCase):
         if kind in {ReleaseKind.TLS_SECURITY_SUCCESSOR, ReleaseKind.TLS_LISTENER_SUCCESSOR}:
             candidates = TLS_SECURITY_CANDIDATES
             immutable = {"zenoh-config", "zenoh-plugin-trait", "validated_struct", "validated_struct_macros"}
-        if kind is ReleaseKind.TLS_INGRESS_SUCCESSOR:
+        if kind in {ReleaseKind.TLS_INGRESS_SUCCESSOR, ReleaseKind.SESSION_STARTUP_SUCCESSOR}:
             immutable = {"zenoh-config", "zenoh-plugin-trait", "zenoh-link-commons", "validated_struct", "validated_struct_macros"}
             candidates = set(EDGES) - immutable
         if kind is ReleaseKind.TLS_TRANSMIT_SUCCESSOR:
@@ -88,6 +88,11 @@ class ConfigurationCohortEvidence(unittest.TestCase):
         if kind is ReleaseKind.MATCHING_SUCCESSOR:
             self.assertEqual({name: archive["version"] for name, archive in ledger.items()}, {
                 "bombay-zenoh": "1.10.16",
+            })
+        if kind is ReleaseKind.SESSION_STARTUP_SUCCESSOR:
+            self.assertEqual({name: archive["version"] for name, archive in ledger.items()}, {
+                "bombay-zenoh-link-tls": "1.11.0", "bombay-zenoh-link": "1.11.0",
+                "bombay-zenoh-transport": "1.10.10", "bombay-zenoh": "1.11.0",
             })
         contents, checksums = {}, {}
         for owner in EDGES:

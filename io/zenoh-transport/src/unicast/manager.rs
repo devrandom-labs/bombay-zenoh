@@ -372,6 +372,11 @@ impl TransportManager {
     }
 
     pub async fn close_unicast(&self) {
+        self.close_unicast_listeners().await;
+        self.close_unicast_transports().await;
+    }
+
+    pub(crate) async fn close_unicast_listeners(&self) {
         tracing::trace!("TransportManagerUnicast::clear()");
 
         let mut pl_guard = zasynclock!(self.state.unicast.link_managers)
@@ -384,7 +389,9 @@ impl TransportManager {
                 let _ = pl.del_listener(ep).await;
             }
         }
+    }
 
+    pub(crate) async fn close_unicast_transports(&self) {
         let mut tu_guard = zasynclock!(self.state.unicast.transports)
             .drain()
             .map(|(_, v)| v)
@@ -415,12 +422,16 @@ impl TransportManager {
         } else {
             let sender = self.new_unicast_link_sender.clone();
             #[cfg(feature = "transport_tls")]
-            let lm: LinkManagerUnicast = match (link_kind, &self.tls_connections) {
-                (LinkKind::Tls, Some(connections)) => {
-                    Arc::new(tls::LinkManagerUnicastTls::with_connection_limit(
-                        sender,
-                        Arc::clone(connections),
-                    ))
+            let lm: LinkManagerUnicast = match link_kind {
+                LinkKind::Tls => {
+                    let manager = match &self.tls_connections {
+                        Some(limit) => tls::LinkManagerUnicastTls::with_connection_limit(
+                            sender,
+                            Arc::clone(limit),
+                        ),
+                        None => tls::LinkManagerUnicastTls::new(sender),
+                    };
+                    Arc::new(manager.with_blocking_tasks(self.blocking_tasks.clone()))
                 }
                 _ => LinkManagerBuilderUnicast::make(sender, endpoint)?,
             };
@@ -565,7 +576,7 @@ impl TransportManager {
         start_tx();
 
         // notify transport's callback interface that there is a new link
-        Self::notify_new_link_unicast(&transport, c_link)
+        self.notify_new_link_unicast(&transport, c_link)
             .await
             .map_err(|e| {
                 InitTransportError::Transport((e, transport.clone(), close::reason::GENERIC))
@@ -579,14 +590,14 @@ impl TransportManager {
     }
 
     async fn notify_new_link_unicast(
+        &self,
         transport: &Arc<dyn TransportUnicastTrait>,
         link: Link,
     ) -> ZResult<()> {
         if let Some(callback) = transport.get_callback() {
-            tokio::task::spawn_blocking(move || {
-                callback.new_link(link);
-            })
-            .await?;
+            self.blocking_tasks
+                .spawn_blocking(move || callback.new_link(link))
+                .await?;
         }
 
         Ok(())
@@ -775,7 +786,7 @@ impl TransportManager {
 
         // Notify transport's callback interface that there is a new link
         transport_error!(
-            Self::notify_new_link_unicast(&t, c_link).await,
+            self.notify_new_link_unicast(&t, c_link).await,
             close::reason::GENERIC
         );
 

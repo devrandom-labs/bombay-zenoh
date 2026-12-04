@@ -58,8 +58,8 @@ fn tls_endpoint(address: &str) -> ZResult<EndPoint> {
 async fn connected_tls_links() -> ZResult<(LinkUnicastTls, LinkUnicastTls)> {
     let endpoint = tls_endpoint("localhost:0")?;
     let supplied = endpoint.config();
-    let client = TlsClientConfig::new(&supplied, &mut None).await?;
-    let server = TlsServerConfig::new(&supplied).await?;
+    let client = TlsClientConfig::new(&supplied, &mut Default::default()).await?;
+    let server = TlsServerConfig::new(&supplied, &mut Default::default()).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let (outgoing, incoming) = tokio::join!(TcpStream::connect(address), listener.accept());
@@ -510,8 +510,8 @@ fn observe_first_handshake(observation: HandshakeObservation) {
             );
             let endpoint = EndPoint::new("tls", "localhost:0", "", configuration).unwrap();
             let supplied = endpoint.config();
-            let client = TlsClientConfig::new(&supplied, &mut None).await.unwrap();
-            let server = TlsServerConfig::new(&supplied).await.unwrap();
+            let client = TlsClientConfig::new(&supplied, &mut Default::default()).await.unwrap();
+            let server = TlsServerConfig::new(&supplied, &mut Default::default()).await.unwrap();
             let client = Arc::new(client.client_config);
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -799,8 +799,8 @@ fn listener_stop_retires_full_handoff_and_preserves_queued_original() {
             );
             let endpoint = EndPoint::new("tls", "localhost:0", "", configuration).unwrap();
             let supplied = endpoint.config();
-            let client = TlsClientConfig::new(&supplied, &mut None).await.unwrap();
-            let server = TlsServerConfig::new(&supplied).await.unwrap();
+            let client = TlsClientConfig::new(&supplied, &mut Default::default()).await.unwrap();
+            let server = TlsServerConfig::new(&supplied, &mut Default::default()).await.unwrap();
             let connector = TlsConnector::from(Arc::new(client.client_config));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -1062,4 +1062,51 @@ fn listener_stop_retires_full_handoff_and_preserves_queued_original() {
                 "listener stop remained pending behind the full original handoff");
         }).await
     }).expect("whole handoff guard is setup/cleanup failure, not law evidence");
+}
+
+#[test]
+fn cancelled_hostname_lookup_keeps_its_connection_slot_until_joined() {
+    let host = Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    host.block_on(async {
+        let (publication, _incoming) = flume::bounded(1);
+        let slots = Arc::new(Semaphore::new(1));
+        let tasks = tokio_util::task::TaskTracker::new();
+        tasks.close();
+        let manager = LinkManagerUnicastTls::with_connection_limit(publication, slots.clone())
+            .with_blocking_tasks(tasks.clone());
+        let (release, released) = oneshot::channel();
+        let (entered, occupied) = oneshot::channel();
+        let occupant = spawn_blocking(move || {
+            entered.send(()).unwrap();
+            released.blocking_recv()
+        });
+        timeout(TLS_IO_WAIT, occupied).await.unwrap().unwrap();
+        let mut opening = Box::pin(manager.new_link(tls_endpoint("localhost:0").unwrap()));
+        tokio::select! {
+            biased;
+            _ = &mut opening => panic!("hostname resolution must wait for the blocking worker"),
+            _ = ready(()) => {}
+        }
+        assert_eq!(slots.available_permits(), 0);
+        drop(opening);
+        let retained = slots.available_permits() == 0;
+        let outstanding = !tasks.is_empty();
+        release.send(()).unwrap();
+        occupant.await.unwrap().unwrap();
+        timeout(TLS_IO_WAIT, tasks.wait()).await.unwrap();
+        assert!(
+            retained,
+            "cancelled hostname resolution released its connection slot early"
+        );
+        assert!(
+            outstanding,
+            "session close missed the queued hostname lookup"
+        );
+        assert_eq!(slots.available_permits(), 1);
+    });
 }

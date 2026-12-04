@@ -375,7 +375,7 @@ pub mod session {
             info::{PeersZenohIdBuilder, RoutersZenohIdBuilder, ZenohIdBuilder},
             publisher::{SessionDeleteBuilder, SessionPutBuilder},
             query::SessionGetBuilder,
-            session::OpenBuilder,
+            session::{OpenBuilder, SessionOpenCancelled, SessionOpening},
         },
         info::SessionInfo,
         session::{open, Session, SessionClosedError, Undeclarable},
