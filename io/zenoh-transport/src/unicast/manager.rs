@@ -431,7 +431,7 @@ impl TransportManager {
                         ),
                         None => tls::LinkManagerUnicastTls::new(sender),
                     };
-                    Arc::new(manager.with_credential_reads(self.tls_credential_reads.clone()))
+                    Arc::new(manager.with_blocking_tasks(self.blocking_tasks.clone()))
                 }
                 _ => LinkManagerBuilderUnicast::make(sender, endpoint)?,
             };
@@ -576,7 +576,7 @@ impl TransportManager {
         start_tx();
 
         // notify transport's callback interface that there is a new link
-        Self::notify_new_link_unicast(&transport, c_link)
+        self.notify_new_link_unicast(&transport, c_link)
             .await
             .map_err(|e| {
                 InitTransportError::Transport((e, transport.clone(), close::reason::GENERIC))
@@ -590,14 +590,14 @@ impl TransportManager {
     }
 
     async fn notify_new_link_unicast(
+        &self,
         transport: &Arc<dyn TransportUnicastTrait>,
         link: Link,
     ) -> ZResult<()> {
         if let Some(callback) = transport.get_callback() {
-            tokio::task::spawn_blocking(move || {
-                callback.new_link(link);
-            })
-            .await?;
+            self.blocking_tasks
+                .spawn_blocking(move || callback.new_link(link))
+                .await?;
         }
 
         Ok(())
@@ -786,7 +786,7 @@ impl TransportManager {
 
         // Notify transport's callback interface that there is a new link
         transport_error!(
-            Self::notify_new_link_unicast(&t, c_link).await,
+            self.notify_new_link_unicast(&t, c_link).await,
             close::reason::GENERIC
         );
 

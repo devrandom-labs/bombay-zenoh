@@ -15,7 +15,7 @@ use std::{
     convert::TryFrom,
     fs::File,
     io::{self, BufReader, Cursor, Read},
-    net::SocketAddr,
+    net::{SocketAddr, ToSocketAddrs},
     num::NonZeroU32,
     path::PathBuf,
     str::FromStr,
@@ -200,7 +200,7 @@ pub(crate) struct TlsServerConfig<'a> {
 }
 
 impl<'a> TlsServerConfig<'a> {
-    pub async fn new(config: &'a Config<'_>, connection: &mut CredentialReader) -> ZResult<Self> {
+    pub async fn new(config: &'a Config<'_>, connection: &mut TlsResources) -> ZResult<Self> {
         let tls_server_client_auth: bool = match config.get(TLS_ENABLE_MTLS) {
             Some(s) => s
                 .parse()
@@ -281,7 +281,7 @@ impl<'a> TlsServerConfig<'a> {
         };
         let mut bind_socket = None;
         if let Some(bind_socket_str) = config.get(BIND_SOCKET) {
-            bind_socket = Some(get_tls_addr(&Address::from(bind_socket_str)).await?);
+            bind_socket = Some(get_tls_addr(&Address::from(bind_socket_str), connection).await?);
         };
 
         Ok(TlsServerConfig {
@@ -300,7 +300,7 @@ impl<'a> TlsServerConfig<'a> {
 
     async fn load_tls_private_key(
         config: &Config<'_>,
-        connection: &mut CredentialReader,
+        connection: &mut TlsResources,
     ) -> ZResult<Vec<u8>> {
         load_tls_key(
             config,
@@ -314,7 +314,7 @@ impl<'a> TlsServerConfig<'a> {
 
     async fn load_tls_certificate(
         config: &Config<'_>,
-        connection: &mut CredentialReader,
+        connection: &mut TlsResources,
     ) -> ZResult<Vec<u8>> {
         load_tls_certificate(
             config,
@@ -334,7 +334,7 @@ pub(crate) struct TlsClientConfig<'a> {
 }
 
 impl<'a> TlsClientConfig<'a> {
-    pub async fn new(config: &'a Config<'_>, connection: &mut CredentialReader) -> ZResult<Self> {
+    pub async fn new(config: &'a Config<'_>, connection: &mut TlsResources) -> ZResult<Self> {
         let tls_client_server_auth: bool = match config.get(TLS_ENABLE_MTLS) {
             Some(s) => s
                 .parse()
@@ -438,7 +438,7 @@ impl<'a> TlsClientConfig<'a> {
         };
         let mut bind_socket = None;
         if let Some(bind_socket_str) = config.get(BIND_SOCKET) {
-            bind_socket = Some(get_tls_addr(&Address::from(bind_socket_str)).await?);
+            bind_socket = Some(get_tls_addr(&Address::from(bind_socket_str), connection).await?);
         };
 
         Ok(TlsClientConfig {
@@ -456,7 +456,7 @@ impl<'a> TlsClientConfig<'a> {
 
     async fn load_tls_private_key(
         config: &Config<'_>,
-        connection: &mut CredentialReader,
+        connection: &mut TlsResources,
     ) -> ZResult<Vec<u8>> {
         load_tls_key(
             config,
@@ -470,7 +470,7 @@ impl<'a> TlsClientConfig<'a> {
 
     async fn load_tls_certificate(
         config: &Config<'_>,
-        connection: &mut CredentialReader,
+        connection: &mut TlsResources,
     ) -> ZResult<Vec<u8>> {
         load_tls_certificate(
             config,
@@ -538,21 +538,21 @@ fn read_bounded_credential_file(file: File, limit: NonZeroU32) -> io::Result<Vec
 }
 
 #[derive(Default)]
-pub(crate) struct CredentialReader {
+pub(crate) struct TlsResources {
     pub(crate) permit: Option<OwnedSemaphorePermit>,
     pub(crate) tasks: TaskTracker,
 }
 
-async fn join_credential_read(
-    connection: &mut CredentialReader,
-    read: impl FnOnce() -> io::Result<Vec<u8>> + Send + 'static,
-) -> io::Result<Vec<u8>> {
+async fn join_blocking<T: Send + 'static>(
+    connection: &mut TlsResources,
+    operation: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
     let permit = connection.permit.take();
-    // A detached result releases its connection slot before reporting the read
+    // A detached result releases its connection slot before reporting the work
     // finished. A live connector takes the slot back before releasing the token.
     let finished = connection.tasks.token();
     let (result, permit, finished) =
-        tokio::task::spawn_blocking(move || (read(), permit, finished))
+        tokio::task::spawn_blocking(move || (operation(), permit, finished))
             .await
             .map_err(io::Error::other)?;
     connection.permit = permit;
@@ -563,11 +563,11 @@ async fn join_credential_read(
 async fn read_credential_file(
     config: &Config<'_>,
     filename: &str,
-    connection: &mut CredentialReader,
+    connection: &mut TlsResources,
 ) -> ZResult<Vec<u8>> {
     let limit = credential_file_limit(config)?;
     let filename = PathBuf::from(filename);
-    Ok(join_credential_read(connection, move || match limit {
+    Ok(join_blocking(connection, move || match limit {
         Some(limit) => read_bounded_credential_file(File::open(filename)?, limit),
         None => std::fs::read(filename),
     })
@@ -579,7 +579,7 @@ async fn load_tls_key(
     tls_private_key_raw_config_key: &str,
     tls_private_key_file_config_key: &str,
     tls_private_key_base64_config_key: &str,
-    connection: &mut CredentialReader,
+    connection: &mut TlsResources,
 ) -> ZResult<Vec<u8>> {
     if let Some(value) = config.get(tls_private_key_raw_config_key) {
         return Ok(value.as_bytes().to_vec());
@@ -609,7 +609,7 @@ async fn load_tls_certificate(
     tls_certificate_raw_config_key: &str,
     tls_certificate_file_config_key: &str,
     tls_certificate_base64_config_key: &str,
-    connection: &mut CredentialReader,
+    connection: &mut TlsResources,
 ) -> ZResult<Vec<u8>> {
     if let Some(value) = config.get(tls_certificate_raw_config_key) {
         return Ok(value.as_bytes().to_vec());
@@ -693,8 +693,18 @@ pub fn base64_decode(data: &str) -> ZResult<Vec<u8>> {
         .map_err(|e| zerror!("Unable to perform base64 decoding: {e:?}"))?)
 }
 
-pub async fn get_tls_addr(address: &Address<'_>) -> ZResult<SocketAddr> {
-    match tokio::net::lookup_host(address.as_str()).await?.next() {
+pub(crate) async fn get_tls_addr(
+    address: &Address<'_>,
+    connection: &mut TlsResources,
+) -> ZResult<SocketAddr> {
+    if let Ok(socket) = address.as_str().parse::<SocketAddr>() {
+        return Ok(socket);
+    }
+    let host = address.as_str().to_owned();
+    match join_blocking(connection, move || host.to_socket_addrs())
+        .await?
+        .next()
+    {
         Some(addr) => Ok(addr),
         None => bail!("Couldn't resolve TLS locator address: {}", address),
     }
@@ -876,7 +886,7 @@ mod tls_pem_tests {
     use zenoh_protocol::core::EndPoint;
 
     use super::{
-        join_credential_read, load_trust_anchors, outgoing_tls_trust_tests::DEPLOYMENT_CA,
+        join_blocking, load_trust_anchors, outgoing_tls_trust_tests::DEPLOYMENT_CA,
         preferred_private_keys, process_pem, read_bounded_credential_file, TlsClientConfig,
         TlsConfigurator, TlsServerConfig,
     };
@@ -995,7 +1005,7 @@ kYikJVUysUelvUMRfljBCbB1jgIhALzl57XtBhJ+QVy5jNMKjU6s9yfCvnzZPTpk
     #[tokio::test]
     async fn cancelled_credential_read_keeps_its_original_connection_slot() {
         let slots = Arc::new(Semaphore::new(1));
-        let mut connection = super::CredentialReader {
+        let mut connection = super::TlsResources {
             permit: Some(Arc::clone(&slots).try_acquire_owned().unwrap()),
             ..Default::default()
         };
@@ -1003,7 +1013,7 @@ kYikJVUysUelvUMRfljBCbB1jgIhALzl57XtBhJ+QVy5jNMKjU6s9yfCvnzZPTpk
         reads.close();
         let (announce, started) = oneshot::channel();
         let (release, held) = mpsc::channel();
-        let mut read = Box::pin(join_credential_read(&mut connection, move || {
+        let mut read = Box::pin(join_blocking(&mut connection, move || {
             announce
                 .send(())
                 .map_err(|_| io::Error::other("credential read observer closed"))?;
@@ -1031,11 +1041,11 @@ kYikJVUysUelvUMRfljBCbB1jgIhALzl57XtBhJ+QVy5jNMKjU6s9yfCvnzZPTpk
         assert!(matches!(began, Ok(Ok(()))));
         assert!(released.is_ok());
         assert_eq!(busy, Some(TryAcquireError::NoPermits));
-        let mut replacement = super::CredentialReader {
+        let mut replacement = super::TlsResources {
             permit: Some(replacement.unwrap().unwrap()),
             ..Default::default()
         };
-        let bytes = join_credential_read(&mut replacement, || Ok(vec![4, 5])).await;
+        let bytes = join_blocking(&mut replacement, || Ok(vec![4, 5])).await;
         let held_after_join = Arc::clone(&slots).try_acquire_owned().err();
         drop(replacement);
         let after_drop = slots.try_acquire_owned();
