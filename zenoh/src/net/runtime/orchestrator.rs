@@ -215,6 +215,7 @@ impl Runtime {
 
         self.bind_listeners(&listeners).await?;
 
+        self.ensure_starting()?;
         if scouting {
             if listen || peers.is_empty() {
                 let ifaces = Runtime::get_interfaces(&ifaces);
@@ -283,6 +284,7 @@ impl Runtime {
 
         self.connect_peers(&peers, false).await?;
 
+        self.ensure_starting()?;
         if scouting {
             self.start_scout(listen, autoconnect, addr, ifaces).await?;
         }
@@ -333,6 +335,7 @@ impl Runtime {
 
         self.connect_peers(&peers, false).await?;
 
+        self.ensure_starting()?;
         if scouting {
             self.start_scout(listen, autoconnect, addr, ifaces).await?;
         }
@@ -394,7 +397,15 @@ impl Runtime {
         Ok(())
     }
 
+    fn ensure_starting(&self) -> ZResult<()> {
+        if self.get_cancellation_token().is_cancelled() {
+            return Err(crate::session::SessionOpenCancelled.into());
+        }
+        Ok(())
+    }
+
     async fn connect_peers(&self, peers: &[EndPoints], single_link: bool) -> ZResult<()> {
+        self.ensure_starting()?;
         let timeout = self.get_global_connect_timeout();
         if timeout.is_zero() {
             self.connect_peers_impl(peers, single_link).await
@@ -429,6 +440,7 @@ impl Runtime {
             // try to connect to each peer in the group
             let mut peers_to_retry = Vec::new();
             for peer in peer_group.as_vec() {
+                self.ensure_starting()?;
                 let endpoint = peer.clone();
                 let retry_config = self.get_connect_retry_config(&endpoint);
                 if retry_config.timeout().is_zero() || self.get_global_connect_timeout().is_zero() {
@@ -475,6 +487,7 @@ impl Runtime {
         for peer_group in peers {
             Self::warn_if_oneof(peer_group);
             for peer in peer_group.as_vec() {
+                self.ensure_starting()?;
                 let endpoint = peer.clone();
                 let retry_config = self.get_connect_retry_config(&endpoint);
                 tracing::debug!(
@@ -573,6 +586,7 @@ impl Runtime {
 
     async fn bind_listeners_impl(&self, listeners: &[EndPoint]) -> ZResult<()> {
         for listener in listeners {
+            self.ensure_starting()?;
             let endpoint = listener.clone();
             let retry_config = self.get_listen_retry_config(&endpoint);
             tracing::debug!("Try to add listener: {:?}: {:?}", endpoint, retry_config);
@@ -961,6 +975,7 @@ impl Runtime {
 
         while let Some(task) = tasks.next().await {
             if let Some((peer, mut period)) = task {
+                self.ensure_starting()?;
                 tracing::debug!(
                     "Try to connect: {:?}: global timeout: {:?}, retry: {:?}",
                     peer,
@@ -1073,7 +1088,7 @@ impl Runtime {
             }
         };
         let finished = cancellation.child_token();
-        let recvs = futures::future::join_all(sockets.iter().map(move |socket| {
+        let receivers = sockets.iter().map(move |socket| {
             let f = f.clone();
             let finished = finished.clone();
             async move {
@@ -1115,10 +1130,18 @@ impl Runtime {
                 }
             }
             .boxed()
-        }));
+        });
+        let receive = async {
+            let (_, _, remaining) = futures::future::select_all(receivers).await;
+            // Discovery succeeds on the first matching peer, as before. When the
+            // owner stops the runtime, also join callbacks already using a socket.
+            if cancellation.is_cancelled() {
+                futures::future::join_all(remaining).await;
+            }
+        };
         tokio::select! {
             _ = send => {},
-            _ = recvs => {},
+            _ = receive => {},
         }
     }
 
@@ -1524,6 +1547,64 @@ mod tests {
 
     use super::*;
     use crate::{net::runtime::RuntimeBuilder, Config};
+
+    #[tokio::test]
+    async fn first_discovered_peer_completes_while_another_interface_is_busy() {
+        let iface = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let source = UdpSocket::bind((iface, 0)).await.unwrap();
+        let sockets = [
+            ScoutSocket {
+                socket: UdpSocket::bind((iface, 0)).await.unwrap(),
+                iface,
+            },
+            ScoutSocket {
+                socket: UdpSocket::bind((iface, 0)).await.unwrap(),
+                iface,
+            },
+        ];
+        let slow = ZenohIdProto::rand();
+        let started = &Notify::new();
+        let destination = source.local_addr().unwrap();
+        let receive = Runtime::scout(
+            &sockets,
+            WhatAmI::Peer.into(),
+            &destination,
+            CancellationToken::new(),
+            |hello| async move {
+                if hello.zid == slow {
+                    started.notify_one();
+                    std::future::pending().await
+                } else {
+                    Loop::Break
+                }
+            },
+        );
+        let send = async {
+            for (socket, zid) in sockets.iter().zip([slow, ZenohIdProto::rand()]) {
+                let hello: ScoutingMessage = HelloProto {
+                    version: zenoh_protocol::VERSION,
+                    whatami: WhatAmI::Peer,
+                    zid,
+                    locators: Vec::new(),
+                }
+                .into();
+                let mut packet = Vec::new();
+                Zenoh080::new().write(&mut packet.writer(), &hello).unwrap();
+                source
+                    .send_to(&packet, socket.socket.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                if zid == slow {
+                    started.notified().await;
+                }
+            }
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(receive, send);
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn empty_scouted_locators_do_not_leave_connection_pending() {
