@@ -405,7 +405,9 @@ mod startup {
         let address = timeout(DEADLINE, async {
             loop {
                 let owner = runtime.upgrade().expect("runtime still opening");
-                if let Some(locator) = owner.get_locators().first() {
+                // Observe the native listener while background startup is still
+                // running. The runtime advertises its locator separately.
+                if let Some(locator) = owner.manager().get_locators_unicast().await.first() {
                     break locator.address().as_str().parse::<SocketAddr>().unwrap();
                 }
                 yield_now().await;
