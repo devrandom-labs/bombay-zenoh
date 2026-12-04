@@ -305,8 +305,17 @@ mod tests {
             TcpListener::bind(address).unwrap_err().kind(),
             ErrorKind::AddrInUse
         );
+        let retry = std::future::IntoFuture::into_future(session.close());
+        tokio::pin!(retry);
+        assert!(timeout(Duration::from_millis(40), &mut retry)
+            .await
+            .is_err());
         drop(release);
         native_task.await.unwrap().unwrap_err();
+        timeout(Duration::from_secs(5), retry)
+            .await
+            .unwrap()
+            .unwrap();
         let _rebound = timeout(Duration::from_secs(5), async {
             loop {
                 match TcpListener::bind(address) {

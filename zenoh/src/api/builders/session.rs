@@ -529,6 +529,33 @@ mod startup {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn dropping_a_live_session_releases_its_listener() {
+        let (observe, receiver) = oneshot::channel();
+        let mut builder = crate::open(listening_config());
+        builder.observe = Some(observe);
+        let session = builder.start().await.unwrap();
+        let runtime = receiver.await.unwrap();
+        let address = runtime.upgrade().unwrap().get_locators()[0]
+            .address()
+            .as_str()
+            .parse::<SocketAddr>()
+            .unwrap();
+        assert_eq!(
+            TcpListener::bind(address).unwrap_err().kind(),
+            ErrorKind::AddrInUse
+        );
+        drop(session);
+        timeout(DEADLINE, async {
+            while runtime.upgrade().is_some() {
+                yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let _rebound = TcpListener::bind(address).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn legacy_invalid_configuration_is_returned_before_entering_executor() {
         struct Refused;
         impl TryFrom<Refused> for crate::Config {

@@ -26,6 +26,10 @@ use std::{
 };
 
 use async_trait::async_trait;
+use futures::{
+    future::{BoxFuture, Shared},
+    FutureExt,
+};
 use itertools::Itertools;
 use once_cell::sync::OnceCell;
 use tokio::sync::{watch, Semaphore};
@@ -165,8 +169,9 @@ impl fmt::Debug for LinkEventsListenerState {
 }
 
 pub(crate) struct SessionState {
-    pub(crate) primitives: Option<Arc<dyn Primitives>>, // @TODO replace with MaybeUninit ??
-    pub(crate) expr_id_counter: AtomicExprId,           // @TODO: manage rollover and uniqueness
+    pub(crate) primitives: Option<Arc<dyn Primitives>>,
+    closing: Option<Shared<BoxFuture<'static, ()>>>,
+    pub(crate) expr_id_counter: AtomicExprId, // @TODO: manage rollover and uniqueness
     pub(crate) qid_counter: AtomicRequestId,
     pub(crate) local_resources: IntHashMap<ExprId, LocalResource>,
     pub(crate) remote_resources: IntHashMap<ExprId, Resource>,
@@ -199,6 +204,7 @@ impl SessionState {
     ) -> SessionState {
         SessionState {
             primitives: None,
+            closing: None,
             expr_id_counter: AtomicExprId::new(1), // Note: start at 1 because 0 is reserved for NO_RESOURCE
             qid_counter: AtomicRequestId::new(0),
             local_resources: IntHashMap::new(),
@@ -806,7 +812,14 @@ impl Clone for Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if self.0.strong_counter.fetch_sub(1, Ordering::Relaxed) == 1 && !self.is_closed() {
-            if let Err(error) = self.close().wait() {
+            if tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+                runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+            }) {
+                let session = self.downgrade();
+                zenoh_runtime::ZRuntime::Net.spawn(async move {
+                    session.close_inner(SessionCloseArgs::default()).await;
+                });
+            } else if let Err(error) = self.close().wait() {
                 tracing::error!(error)
             }
         }
@@ -3777,15 +3790,31 @@ impl Closee for WeakSession {
     type CloseArgs = SessionCloseArgs;
     #[allow(unused_variables)] // SessionCloseArgs are only required for wait until callback execution ends under unstable
     async fn close_inner(&self, close_args: SessionCloseArgs) {
-        let primitives = zwrite!(self.0.state).primitives.take();
-
         // defer the cleanup of internal data structures by taking them out of the locked state
         // this is needed because callbacks may contain entities which need to acquire the
         // lock to be dropped, so callback must be dropped without the lock held
         // Do this step before closing runtime and transport to prevent new callbacks from being called
         // while closing
-        {
+        let closing = {
             let mut state = zwrite!(self.0.state);
+            if let Some(primitives) = state.primitives.take() {
+                let tasks = self.0.task_controller.clone();
+                let runtime = self.0.runtime.static_runtime().cloned();
+                state.closing = Some(
+                    async move {
+                        tasks.terminate_all_async().await;
+                        if let Some(runtime) = runtime {
+                            info!(zid = %runtime.zid(), "close session");
+                            runtime.get_closee().close_inner(()).await;
+                        } else {
+                            primitives.send_close();
+                        }
+                    }
+                    .boxed()
+                    .shared(),
+                );
+            }
+            let closing = state.closing.clone();
             let _queryables = std::mem::take(&mut state.queryables);
             let _subscribers = std::mem::take(&mut state.subscribers);
             let _liveliness_subscribers = std::mem::take(&mut state.liveliness_subscribers);
@@ -3796,7 +3825,8 @@ impl Closee for WeakSession {
             let _transport_event_listeners = std::mem::take(&mut state.transport_events_listeners);
             let _link_event_listeners = std::mem::take(&mut state.link_events_listeners);
             drop(state);
-        }
+            closing
+        };
         // after this point, no callbacks can be present in session anymore,
         // since all existing ones have been dropped and no new ones can be created since primitives have been taken out of session state
 
@@ -3804,19 +3834,8 @@ impl Closee for WeakSession {
             self.0.callbacks_drop_sync_group.wait_async().await;
         }
 
-        let Some(primitives) = primitives else {
-            return;
-        };
-
-        if let Some(r) = self.0.runtime.static_runtime() {
-            // session created by plugins never have a copy of static_runtime, so the code below will run only inside zenohd
-            info!(zid = %self.zid(), "close session");
-            self.0.task_controller.terminate_all_async().await;
-            let closee = r.get_closee();
-            closee.close_inner(()).await;
-        } else {
-            self.0.task_controller.terminate_all_async().await;
-            primitives.send_close();
+        if let Some(closing) = closing {
+            closing.await;
         }
     }
 }

@@ -189,7 +189,7 @@ pub(crate) struct RuntimeState {
     #[cfg(feature = "plugins")]
     plugins_manager: Mutex<PluginsManager>,
     start_conditions: Arc<StartConditions>,
-    pending_connections: tokio::sync::Mutex<HashSet<ZenohIdProto>>,
+    pending_connections: std::sync::Mutex<HashSet<ZenohIdProto>>,
     namespace: Option<OwnedNonWildKeyExpr>,
     #[cfg(feature = "stats")]
     stats: zenoh_stats::StatsRegistry,
@@ -532,14 +532,6 @@ impl RuntimeState {
         &self.start_conditions
     }
 
-    async fn insert_pending_connection(&self, zid: ZenohIdProto) -> bool {
-        self.pending_connections.lock().await.insert(zid)
-    }
-
-    async fn remove_pending_connection(&self, zid: &ZenohIdProto) -> bool {
-        self.pending_connections.lock().await.remove(zid)
-    }
-
     fn get_transports_unicast_peers(&self) -> Vec<TransportPeer> {
         zenoh_runtime::ZRuntime::Net
             .block_in_place(self.manager.get_transports_unicast())
@@ -841,7 +833,7 @@ impl RuntimeBuilder {
                 #[cfg(feature = "plugins")]
                 plugins_manager: Mutex::new(plugins_manager),
                 start_conditions: Arc::new(StartConditions::default()),
-                pending_connections: tokio::sync::Mutex::new(HashSet::new()),
+                pending_connections: std::sync::Mutex::new(HashSet::new()),
                 namespace,
                 #[cfg(feature = "stats")]
                 stats,
@@ -1040,12 +1032,18 @@ impl Runtime {
         self.state.start_conditions()
     }
 
-    pub(crate) async fn insert_pending_connection(&self, zid: ZenohIdProto) -> bool {
-        self.state.insert_pending_connection(zid).await
+    fn reserve_connection(&self, zid: ZenohIdProto) -> Option<PendingConnection<'_>> {
+        let peers = &self.state.pending_connections;
+        peers
+            .lock()
+            .unwrap()
+            .insert(zid)
+            .then(|| PendingConnection { peers, zid })
     }
 
-    pub(crate) async fn remove_pending_connection(&self, zid: &ZenohIdProto) -> bool {
-        self.state.remove_pending_connection(zid).await
+    #[cfg(test)]
+    fn remove_pending_connection(&self, zid: &ZenohIdProto) -> bool {
+        self.state.pending_connections.lock().unwrap().remove(zid)
     }
 
     #[cfg(feature = "stats")]
@@ -1063,6 +1061,17 @@ impl Runtime {
 impl From<Runtime> for DynamicRuntime {
     fn from(value: Runtime) -> Self {
         DynamicRuntime(value.state)
+    }
+}
+
+struct PendingConnection<'a> {
+    peers: &'a std::sync::Mutex<HashSet<ZenohIdProto>>,
+    zid: ZenohIdProto,
+}
+
+impl Drop for PendingConnection<'_> {
+    fn drop(&mut self) {
+        self.peers.lock().unwrap().remove(&self.zid);
     }
 }
 
