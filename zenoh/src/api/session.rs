@@ -971,6 +971,10 @@ impl Session {
     /// entity after session closing is a no-op. Session state can be checked with
     /// [`Session::is_closed`].
     ///
+    /// Concurrent callers join the same cleanup. A callback that calls close
+    /// from its own destructor during session cleanup acknowledges the close
+    /// already in progress, allowing the destructor to return.
+    ///
     /// Sessions are automatically closed when all their instances are dropped, same as `Arc`.
     /// You may still want to use this function to handle errors or close the session
     /// explicitly.
@@ -3785,36 +3789,16 @@ pub(crate) struct SessionCloseArgs {
     pub(crate) wait_callbacks: bool,
 }
 
-#[async_trait]
-impl Closee for WeakSession {
-    type CloseArgs = SessionCloseArgs;
-    #[allow(unused_variables)] // SessionCloseArgs are only required for wait until callback execution ends under unstable
-    async fn close_inner(&self, close_args: SessionCloseArgs) {
-        // defer the cleanup of internal data structures by taking them out of the locked state
-        // this is needed because callbacks may contain entities which need to acquire the
-        // lock to be dropped, so callback must be dropped without the lock held
-        // Do this step before closing runtime and transport to prevent new callbacks from being called
-        // while closing
-        let closing = {
+tokio::task_local! {
+    static RETIRING_CALLBACKS: WeakSession;
+}
+
+impl WeakSession {
+    async fn finish_close(&self, primitives: Arc<dyn Primitives>, wait_callbacks: bool) {
+        // Removing the maps precedes native teardown. User callback destructors
+        // run outside the state lock and may synchronously close this session.
+        RETIRING_CALLBACKS.sync_scope(self.clone(), || {
             let mut state = zwrite!(self.0.state);
-            if let Some(primitives) = state.primitives.take() {
-                let tasks = self.0.task_controller.clone();
-                let runtime = self.0.runtime.static_runtime().cloned();
-                state.closing = Some(
-                    async move {
-                        tasks.terminate_all_async().await;
-                        if let Some(runtime) = runtime {
-                            info!(zid = %runtime.zid(), "close session");
-                            runtime.get_closee().close_inner(()).await;
-                        } else {
-                            primitives.send_close();
-                        }
-                    }
-                    .boxed()
-                    .shared(),
-                );
-            }
-            let closing = state.closing.clone();
             let _queryables = std::mem::take(&mut state.queryables);
             let _subscribers = std::mem::take(&mut state.subscribers);
             let _liveliness_subscribers = std::mem::take(&mut state.liveliness_subscribers);
@@ -3825,17 +3809,53 @@ impl Closee for WeakSession {
             let _transport_event_listeners = std::mem::take(&mut state.transport_events_listeners);
             let _link_event_listeners = std::mem::take(&mut state.link_events_listeners);
             drop(state);
-            closing
-        };
-        // after this point, no callbacks can be present in session anymore,
-        // since all existing ones have been dropped and no new ones can be created since primitives have been taken out of session state
-
-        if close_args.wait_callbacks {
+        });
+        if wait_callbacks {
             self.0.callbacks_drop_sync_group.wait_async().await;
         }
+        self.0.task_controller.terminate_all_async().await;
+        if let Some(runtime) = self.0.runtime.static_runtime() {
+            info!(zid = %runtime.zid(), "close session");
+            runtime.get_closee().close_inner(()).await;
+        } else {
+            primitives.send_close();
+        }
+    }
+}
 
+#[async_trait]
+impl Closee for WeakSession {
+    type CloseArgs = SessionCloseArgs;
+
+    fn is_reentrant(&self) -> bool {
+        RETIRING_CALLBACKS
+            .try_with(|owner| Arc::ptr_eq(&owner.0, &self.0))
+            .unwrap_or(false)
+    }
+
+    async fn close_inner(&self, close_args: SessionCloseArgs) {
+        let (closing, already_closing) = {
+            let mut state = zwrite!(self.0.state);
+            let already_closing = state.closing.is_some();
+            if let Some(primitives) = state.primitives.take() {
+                let owner = self.clone();
+                state.closing = Some(
+                    async move {
+                        owner
+                            .finish_close(primitives, close_args.wait_callbacks)
+                            .await;
+                    }
+                    .boxed()
+                    .shared(),
+                );
+            }
+            (state.closing.clone(), already_closing)
+        };
         if let Some(closing) = closing {
             closing.await;
+        }
+        if already_closing && close_args.wait_callbacks {
+            self.0.callbacks_drop_sync_group.wait_async().await;
         }
     }
 }
@@ -3845,6 +3865,101 @@ impl Closeable for Session {
 
     fn get_closee(&self) -> Self::TClosee {
         self.downgrade()
+    }
+}
+
+#[cfg(all(test, feature = "transport_tls"))]
+mod close_observers {
+    use super::{tls_configuration, MatchingStatusType, Session};
+    use crate::{
+        handlers::{CallbackDrop, FifoChannel, IntoHandler},
+        key_expr::KeyExpr,
+        matching::MatchingStatus,
+        sample::Locality,
+    };
+    use std::{future::IntoFuture, sync::mpsc, time::Duration};
+    use tokio::{sync::oneshot, time::timeout};
+    use zenoh_core::Wait;
+
+    fn on_listener_drop(session: &Session, close: impl FnOnce() + Send + Sync + 'static) {
+        let mut close = Some(close);
+        let (callback, ()) = CallbackDrop {
+            callback: |_: MatchingStatus| {},
+            drop: move || close.take().unwrap()(),
+        }
+        .into_handler();
+        let listener = session
+            .declare_matches_listener_inner(
+                &KeyExpr::try_from("close/observers").unwrap(),
+                Locality::SessionLocal,
+                MatchingStatusType::Subscribers,
+                callback,
+                None,
+            )
+            .unwrap();
+        drop(listener);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn two_callback_destructors_can_close_their_own_session() {
+        let session = crate::open(tls_configuration()).start().await.unwrap();
+        let (report, reports) = mpsc::channel();
+        for _ in 0..2 {
+            let closing = session.clone();
+            let report = report.clone();
+            on_listener_drop(&session, move || {
+                report.send(closing.close().wait()).unwrap();
+            });
+        }
+        timeout(Duration::from_secs(3), session.close().into_future())
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..2 {
+            reports.try_recv().unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn another_close_waits_until_the_subscriber_channel_is_retired() {
+        let session = crate::open(tls_configuration()).start().await.unwrap();
+        let subscriber = session
+            .declare_subscriber("close/channel")
+            .with(FifoChannel::new(1))
+            .await
+            .unwrap();
+        let (entered, inside_callback) = oneshot::channel();
+        let (release, held) = mpsc::sync_channel(1);
+        let held = std::sync::Mutex::new(held);
+        on_listener_drop(&session, move || {
+            entered.send(()).unwrap();
+            tokio::task::block_in_place(|| {
+                held.into_inner()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+            });
+        });
+        let original = tokio::spawn(session.close().into_future());
+        timeout(Duration::from_secs(3), inside_callback)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(subscriber.try_recv(), Ok(None)));
+        let retry = session.close().into_future();
+        tokio::pin!(retry);
+        let early = timeout(Duration::from_millis(100), &mut retry).await;
+        release.send(()).unwrap();
+        assert!(
+            early.is_err(),
+            "another caller observed close while the subscriber was still live"
+        );
+        timeout(Duration::from_secs(3), retry)
+            .await
+            .unwrap()
+            .unwrap();
+        original.await.unwrap().unwrap();
+        assert!(subscriber.try_recv().is_err());
     }
 }
 

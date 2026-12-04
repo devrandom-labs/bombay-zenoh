@@ -89,6 +89,9 @@ impl<TCloseable: Closeable> Resolvable for CloseBuilder<TCloseable> {
 
 impl<TCloseable: Closeable> Wait for CloseBuilder<TCloseable> {
     fn wait(self) -> Self::To {
+        if self.closee.is_reentrant() {
+            return Ok(());
+        }
         let future = self.into_future();
         match tokio::runtime::Handle::try_current() {
             Ok(_) => {
@@ -128,6 +131,9 @@ impl<TCloseable: Closeable> IntoFuture for CloseBuilder<TCloseable> {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(
             async move {
+                if self.closee.is_reentrant() {
+                    return Ok(());
+                }
                 // A caller's deadline bounds observation. Native teardown keeps its
                 // owner even if this future is dropped while a callback is running.
                 let close = ZRuntime::Net.spawn(async move {
@@ -253,6 +259,9 @@ impl<TOutput: Send + 'static> IntoFuture for NolocalJoinHandle<TOutput> {
 #[async_trait]
 pub(crate) trait Closee: Send + Sync + 'static {
     type CloseArgs: Default + Send + Sync;
+    fn is_reentrant(&self) -> bool {
+        false
+    }
     async fn close_inner(&self, close_arg: Self::CloseArgs);
 }
 

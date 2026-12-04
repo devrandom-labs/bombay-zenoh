@@ -190,6 +190,8 @@ def main():
                 "api::builders::session::startup::cancellation_joins_credential_reader_after_native_timeout",
                 "api::builders::session::startup::cancelling_listener_retry_skips_the_next_peer",
                 "api::builders::close::tests::close_deadline_keeps_native_teardown_owned",
+                "api::session::close_observers::another_close_waits_until_the_subscriber_channel_is_retired",
+                "api::session::close_observers::two_callback_destructors_can_close_their_own_session",
                 "net::runtime::orchestrator::tests::first_discovered_peer_completes_while_another_interface_is_busy",
                 "net::runtime::orchestrator::tests::cancelled_discovery_skips_remaining_advertised_addresses",
             )
