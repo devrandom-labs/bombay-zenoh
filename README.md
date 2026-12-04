@@ -98,9 +98,16 @@ Omission preserves the prior file-loading behavior. Config and plugin trait
 are `1.10.5`, TLS link and link are `1.10.8`, and transport is `1.10.9`.
 Link commons stays at `1.10.3`.
 
-Candidate SDK `1.10.16` keeps one refresh worker per matching listener
+Published SDK `1.10.16` keeps one refresh worker per matching listener
 and shares one pending signal across updates. Listener removal closes the
 signal before releasing the callback. Dependency versions stay unchanged.
+
+Candidate SDK `1.11.0` adds `zenoh::open(config).start()` for applications
+that need to cancel and join startup. Call `opening.cancel()`, then await
+the same opening. An opening that already succeeded yields its session.
+Existing `.await` and `.wait()` callers retain their original behavior.
+Transport `1.10.10` joins incoming connection tasks before closing transports
+and reports the cause observed by a link when it closes.
 
 Maintainers run both pinned profiles:
 

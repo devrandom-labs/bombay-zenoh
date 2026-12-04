@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh"
-version = "1.10.16"
+version = "1.11.0"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-transport"
-version = "1.10.9"
+version = "1.10.10"
 dependencies = [
  "async-trait",
  "bombay-zenoh-config",
