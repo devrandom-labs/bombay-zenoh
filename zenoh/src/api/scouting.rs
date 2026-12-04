@@ -180,13 +180,19 @@ pub(crate) fn _scout(
             let task = TerminatableTask::spawn(
                 zenoh_runtime::ZRuntime::Acceptor,
                 async move {
-                    let scout = Runtime::scout(&sockets, what, &addr, move |hello| {
-                        let callback = callback.clone();
-                        async move {
-                            callback.call(hello.into());
-                            Loop::Continue
-                        }
-                    });
+                    let scout = Runtime::scout(
+                        &sockets,
+                        what,
+                        &addr,
+                        cancellation_token_clone.clone(),
+                        move |hello| {
+                            let callback = callback.clone();
+                            async move {
+                                callback.call(hello.into());
+                                Loop::Continue
+                            }
+                        },
+                    );
                     tokio::select! {
                         _ = scout => {},
                         _ = cancellation_token_clone.cancelled() => { tracing::trace!("stop scout({}, {})", what, &config); },

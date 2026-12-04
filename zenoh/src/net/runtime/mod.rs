@@ -849,7 +849,11 @@ impl RuntimeBuilder {
             }),
         };
         *handler.runtime.write().unwrap() = Runtime::downgrade(&runtime);
-        get_mut_unchecked(&mut runtime.state.router.clone()).init_hats(runtime.clone())?;
+        let hats = get_mut_unchecked(&mut runtime.state.router.clone()).init_hats(runtime.clone());
+        if let Err(error) = hats {
+            runtime.get_closee().close_inner(()).await;
+            return Err(error);
+        }
 
         // Admin space
         if start_admin_space {

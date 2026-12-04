@@ -820,9 +820,10 @@ impl TransportManager {
     }
 
     pub async fn close(&self) {
+        // Join incoming establishments before draining their registered transports.
+        self.task_controller.terminate_all_async().await;
         self.close_unicast().await;
         self.close_multicast().await;
-        self.task_controller.terminate_all_async().await;
     }
 
     /*************************************/

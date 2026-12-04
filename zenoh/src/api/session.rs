@@ -42,7 +42,7 @@ use zenoh_config::{
 };
 #[cfg(feature = "unstable")]
 use zenoh_config::{wrappers::EntityGlobalId, GenericConfig};
-use zenoh_core::{zconfigurable, zread, Resolve, ResolveClosure, ResolveFuture, Wait};
+use zenoh_core::{zconfigurable, zread, Resolve, ResolveClosure, Wait};
 use zenoh_keyexpr::keyexpr_tree::{IKeyExprTree, IKeyExprTreeNode, KeBoxTree};
 use zenoh_protocol::{
     core::{
@@ -1473,41 +1473,67 @@ impl Session {
 }
 
 impl Session {
-    #[allow(clippy::new_ret_no_self)]
-    pub(super) fn new(
+    pub(super) async fn open_owned(
         config: Config,
+        cancellation: tokio_util::sync::CancellationToken,
+        #[cfg(test)] observe: Option<
+            tokio::sync::oneshot::Sender<crate::net::runtime::WeakRuntime>,
+        >,
         #[cfg(feature = "shared-memory")] shm_clients: Option<Arc<ShmClientStorage>>,
         #[cfg(feature = "unstable")] timestamp_callback: Option<GetTimestampCallback>,
-    ) -> impl Resolve<ZResult<Session>> {
-        ResolveFuture::new(async move {
-            if !zenoh_config::Config::validate_queries_max_retained(config.0.queries_max_retained())
-            {
-                bail!("queries_max_retained exceeds Semaphore::MAX_PERMITS");
-            }
-            tracing::debug!("Config: {:?}", &config);
-            let aggregated_subscribers = config.0.aggregation().subscribers().clone();
-            let aggregated_publishers = config.0.aggregation().publishers().clone();
-            #[allow(unused_mut)] // Required for shared-memory
-            let mut runtime = RuntimeBuilder::new(config);
-            #[cfg(feature = "shared-memory")]
-            {
-                runtime = runtime.shm_clients(shm_clients);
-            }
-            #[cfg(feature = "unstable")]
-            {
-                runtime = runtime.timestamp_callback(timestamp_callback);
-            }
-            let mut runtime = runtime.build().await?;
+    ) -> ZResult<Session> {
+        if cancellation.is_cancelled() {
+            return Err(crate::session::SessionOpenCancelled.into());
+        }
+        if !zenoh_config::Config::validate_queries_max_retained(config.0.queries_max_retained()) {
+            bail!("queries_max_retained exceeds Semaphore::MAX_PERMITS");
+        }
+        tracing::debug!("Config: {:?}", &config);
+        let aggregated_subscribers = config.0.aggregation().subscribers().clone();
+        let aggregated_publishers = config.0.aggregation().publishers().clone();
+        #[allow(unused_mut)] // Required for shared-memory
+        let mut runtime = RuntimeBuilder::new(config);
+        #[cfg(feature = "shared-memory")]
+        {
+            runtime = runtime.shm_clients(shm_clients);
+        }
+        #[cfg(feature = "unstable")]
+        {
+            runtime = runtime.timestamp_callback(timestamp_callback);
+        }
+        let mut runtime = runtime.build().await?;
+        #[cfg(test)]
+        if let Some(observe) = observe {
+            let _ = observe.send(crate::net::runtime::Runtime::downgrade(&runtime));
+        }
 
-            let session = Self::init(
-                runtime.clone().into(),
-                aggregated_subscribers,
-                aggregated_publishers,
-            )
-            .await?;
-            runtime.start().await?;
-            Ok(session)
-        })
+        let session = match Self::init(
+            runtime.clone().into(),
+            aggregated_subscribers,
+            aggregated_publishers,
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                runtime.get_closee().close_inner(()).await;
+                return Err(error);
+            }
+        };
+        match runtime.start_session(&cancellation).await {
+            Ok(()) if !cancellation.is_cancelled() => Ok(session),
+            result => {
+                session.close_opening().await;
+                result?;
+                Err(crate::session::SessionOpenCancelled.into())
+            }
+        }
+    }
+
+    pub(super) async fn close_opening(&self) {
+        self.get_closee()
+            .close_inner(SessionCloseArgs::default())
+            .await;
     }
 
     pub(crate) fn runtime(&self) -> &GenericRuntime {
@@ -5551,7 +5577,7 @@ mod tls_connections {
     use tokio::sync::Semaphore;
     use zenoh_config::{Config, WhatAmI};
 
-    use super::unicast_receive_budget::tls_configuration;
+    use super::tls_configuration;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn oversized_tls_connection_limit_refuses_startup() {
@@ -5649,55 +5675,52 @@ mod tls_connections {
     }
 }
 
+#[cfg(all(test, feature = "transport_tls"))]
+pub(crate) fn tls_configuration() -> zenoh_config::Config {
+    let mut config = zenoh_config::Config::default();
+    config.set_mode(Some(zenoh_config::WhatAmI::Peer)).unwrap();
+    config.scouting.multicast.set_enabled(Some(false)).unwrap();
+    config.scouting.gossip.set_enabled(Some(false)).unwrap();
+    config.listen.endpoints.set(Vec::new()).unwrap();
+    config.connect.endpoints.set(Vec::new()).unwrap();
+    config
+        .set_queries_max_retained(std::num::NonZeroUsize::new(2))
+        .unwrap();
+    let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/declaration-pressure");
+    for (field, file) in [
+        ("root_ca_certificate", "root-ca.pem"),
+        ("listen_certificate", "localhost-certificate.pem"),
+        ("listen_private_key", "localhost-private-key.pem"),
+        ("connect_certificate", "localhost-certificate.pem"),
+        ("connect_private_key", "localhost-private-key.pem"),
+    ] {
+        config
+            .insert_json5(
+                &format!("transport/link/tls/{field}"),
+                &serde_json::to_string(&fixtures.join(file)).unwrap(),
+            )
+            .unwrap();
+    }
+    config
+        .insert_json5("transport/link/tls/enable_mtls", "true")
+        .unwrap();
+    config
+        .insert_json5("transport/link/tls/verify_name_on_connect", "true")
+        .unwrap();
+    config
+        .insert_json5("transport/link/tls/use_public_pki", "false")
+        .unwrap();
+    config
+}
+
 #[cfg(all(test, feature = "transport_tls", feature = "unstable"))]
 mod unicast_receive_budget {
-    use std::{
-        num::{NonZeroU32, NonZeroUsize},
-        path::PathBuf,
-        time::Duration,
-    };
+    use std::{num::NonZeroU32, time::Duration};
 
-    use zenoh_config::{Config, WhatAmI};
+    use super::tls_configuration;
 
     use crate::{handlers::FifoChannel, query::ConsolidationMode, sample::Locality};
-
-    pub(super) fn tls_configuration() -> Config {
-        let mut config = Config::default();
-        config.set_mode(Some(WhatAmI::Peer)).unwrap();
-        config.scouting.multicast.set_enabled(Some(false)).unwrap();
-        config.scouting.gossip.set_enabled(Some(false)).unwrap();
-        config.listen.endpoints.set(Vec::new()).unwrap();
-        config.connect.endpoints.set(Vec::new()).unwrap();
-        config
-            .set_queries_max_retained(NonZeroUsize::new(2))
-            .unwrap();
-        let fixtures =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/declaration-pressure");
-        for (field, file) in [
-            ("root_ca_certificate", "root-ca.pem"),
-            ("listen_certificate", "localhost-certificate.pem"),
-            ("listen_private_key", "localhost-private-key.pem"),
-            ("connect_certificate", "localhost-certificate.pem"),
-            ("connect_private_key", "localhost-private-key.pem"),
-        ] {
-            config
-                .insert_json5(
-                    &format!("transport/link/tls/{field}"),
-                    &serde_json::to_string(&fixtures.join(file)).unwrap(),
-                )
-                .unwrap();
-        }
-        config
-            .insert_json5("transport/link/tls/enable_mtls", "true")
-            .unwrap();
-        config
-            .insert_json5("transport/link/tls/verify_name_on_connect", "true")
-            .unwrap();
-        config
-            .insert_json5("transport/link/tls/use_public_pki", "false")
-            .unwrap();
-        config
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn tls_receive_budget_refuses_unsupported_transport_mode() {

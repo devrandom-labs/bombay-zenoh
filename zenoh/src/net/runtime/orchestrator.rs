@@ -160,6 +160,25 @@ impl Runtime {
         }
     }
 
+    pub(crate) async fn start_session(&mut self, request: &CancellationToken) -> ZResult<()> {
+        if request.is_cancelled() {
+            return Err(crate::session::SessionOpenCancelled.into());
+        }
+        let tasks = self.state.task_controller.clone();
+        let start = self.start();
+        tokio::pin!(start);
+        tokio::select! {
+            biased;
+            () = request.cancelled() => {
+                // Wake retry and scouting waits. Finish any native operation already
+                // using a socket or blocking callback before draining the manager.
+                let _ = tokio::join!(tasks.terminate_all_async(), start);
+                Err(crate::session::SessionOpenCancelled.into())
+            }
+            result = &mut start => result,
+        }
+    }
+
     pub async fn start(&mut self) -> ZResult<()> {
         match self.whatami() {
             WhatAmI::Client => self.start_client().await,
@@ -270,9 +289,14 @@ impl Runtime {
 
         if wait_scouting
             && (scouting || !peers.is_empty())
-            && tokio::time::timeout(delay, self.state.start_conditions.notified())
+            && self
+                .get_cancellation_token()
+                .run_until_cancelled(tokio::time::timeout(
+                    delay,
+                    self.state.start_conditions.notified(),
+                ))
                 .await
-                .is_err()
+                .is_some_and(|result| result.is_err())
             && !peers.is_empty()
         {
             tracing::warn!("Scouting delay elapsed before start conditions are met.");
@@ -313,7 +337,9 @@ impl Runtime {
             self.start_scout(listen, autoconnect, addr, ifaces).await?;
         }
 
-        tokio::time::sleep(delay).await;
+        self.get_cancellation_token()
+            .run_until_cancelled(tokio::time::sleep(delay))
+            .await;
         Ok(())
     }
 
@@ -587,11 +613,14 @@ impl Runtime {
         retry_config: zenoh_config::ConnectionRetryConf,
     ) {
         let mut period = retry_config.period();
-        loop {
+        let cancellation = self.get_cancellation_token();
+        while !cancellation.is_cancelled() {
             if self.add_listener(listener.clone()).await.is_ok() {
                 break;
             }
-            tokio::time::sleep(period.next_duration()).await;
+            cancellation
+                .run_until_cancelled(tokio::time::sleep(period.next_duration()))
+                .await;
         }
     }
 
@@ -998,6 +1027,7 @@ impl Runtime {
         sockets: &[ScoutSocket],
         matcher: WhatAmIMatcher,
         mcast_addr: &SocketAddr,
+        cancellation: CancellationToken,
         f: F,
     ) where
         F: Fn(HelloProto) -> Fut + std::marker::Send + std::marker::Sync + Clone,
@@ -1042,12 +1072,20 @@ impl Runtime {
                 }
             }
         };
-        let recvs = futures::future::select_all(sockets.iter().map(move |socket| {
+        let finished = cancellation.child_token();
+        let recvs = futures::future::join_all(sockets.iter().map(move |socket| {
             let f = f.clone();
+            let finished = finished.clone();
             async move {
                 let mut buf = vec![0; RCV_BUF_SIZE];
                 loop {
-                    match socket.socket.recv_from(&mut buf).await {
+                    let Some(received) = finished
+                        .run_until_cancelled(socket.socket.recv_from(&mut buf))
+                        .await
+                    else {
+                        return;
+                    };
+                    match received {
                         Ok((n, peer)) => {
                             let mut reader = buf.as_slice()[..n].reader();
                             let codec = Zenoh080::new();
@@ -1057,6 +1095,7 @@ impl Runtime {
                                 if let ScoutingBody::Hello(hello) = &msg.body {
                                     if matcher.matches(hello.whatami) {
                                         if let Loop::Break = f(hello.clone()).await {
+                                            finished.cancel();
                                             break;
                                         }
                                     } else {
@@ -1235,17 +1274,23 @@ impl Runtime {
         timeout: std::time::Duration,
     ) -> ZResult<()> {
         let scout = async {
-            Runtime::scout(sockets, what, addr, move |hello| async move {
-                tracing::info!("Found {:?}", hello);
-                if !hello.locators.is_empty() {
-                    if self.connect(&hello.zid, &hello.locators).await {
-                        return Loop::Break;
+            Runtime::scout(
+                sockets,
+                what,
+                addr,
+                self.get_cancellation_token(),
+                move |hello| async move {
+                    tracing::info!("Found {:?}", hello);
+                    if !hello.locators.is_empty() {
+                        if self.connect(&hello.zid, &hello.locators).await {
+                            return Loop::Break;
+                        }
+                    } else {
+                        tracing::debug!("Received Hello with no locators: {:?}", hello);
                     }
-                } else {
-                    tracing::debug!("Received Hello with no locators: {:?}", hello);
-                }
-                Loop::Continue
-            })
+                    Loop::Continue
+                },
+            )
             .await;
             Ok(())
         };
@@ -1269,6 +1314,7 @@ impl Runtime {
             ucast_sockets,
             autoconnect.matcher(),
             addr,
+            self.get_cancellation_token(),
             move |hello| async move {
                 if hello.locators.is_empty() {
                     tracing::debug!("Received Hello with no locators: {:?}", hello);
