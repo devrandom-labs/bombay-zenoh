@@ -548,13 +548,14 @@ async fn join_credential_read(
     read: impl FnOnce() -> io::Result<Vec<u8>> + Send + 'static,
 ) -> io::Result<Vec<u8>> {
     let permit = connection.permit.take();
-    // Keep the permit beside the result in case the waiting connector is cancelled.
-    let (result, permit) = connection
-        .tasks
-        .spawn_blocking(move || (read(), permit))
+    // A detached result releases its connection slot before reporting the read
+    // finished. A live connector takes the slot back before releasing the token.
+    let finished = connection.tasks.token();
+    let (result, permit, finished) = tokio::task::spawn_blocking(move || (read(), permit, finished))
         .await
         .map_err(io::Error::other)?;
     connection.permit = permit;
+    drop(finished);
     result
 }
 
@@ -1023,6 +1024,7 @@ kYikJVUysUelvUMRfljBCbB1jgIhALzl57XtBhJ+QVy5jNMKjU6s9yfCvnzZPTpk
         tokio::time::timeout(Duration::from_secs(5), reads.wait())
             .await
             .unwrap();
+        assert_eq!(slots.available_permits(), 1);
         let replacement =
             tokio::time::timeout(Duration::from_secs(5), Arc::clone(&slots).acquire_owned()).await;
         assert!(matches!(began, Ok(Ok(()))));
