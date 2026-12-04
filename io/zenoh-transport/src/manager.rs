@@ -704,6 +704,8 @@ pub struct TransportManager {
     pub(crate) unicast_receive: Option<Arc<ReceiveBudget>>,
     #[cfg(feature = "transport_tls")]
     pub(crate) tls_connections: Option<Arc<Semaphore>>,
+    #[cfg(feature = "transport_tls")]
+    pub(crate) tls_credential_reads: tokio_util::task::TaskTracker,
     pub(crate) prng: Arc<AsyncMutex<PseudoRng>>,
     pub(crate) cipher: Arc<BlockCipher>,
     pub(crate) locator_inspector: zenoh_link::LocatorInspector,
@@ -770,6 +772,12 @@ impl TransportManager {
             tls_connections: params
                 .tls_connection_limit
                 .map(|limit| Arc::new(Semaphore::new(limit.get()))),
+            #[cfg(feature = "transport_tls")]
+            tls_credential_reads: {
+                let reads = tokio_util::task::TaskTracker::new();
+                reads.close();
+                reads
+            },
             prng: Arc::new(AsyncMutex::new(prng)),
             cipher: Arc::new(cipher),
             locator_inspector: Default::default(),

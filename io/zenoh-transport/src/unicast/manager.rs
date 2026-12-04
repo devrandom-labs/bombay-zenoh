@@ -415,12 +415,13 @@ impl TransportManager {
         } else {
             let sender = self.new_unicast_link_sender.clone();
             #[cfg(feature = "transport_tls")]
-            let lm: LinkManagerUnicast = match (link_kind, &self.tls_connections) {
-                (LinkKind::Tls, Some(connections)) => {
-                    Arc::new(tls::LinkManagerUnicastTls::with_connection_limit(
-                        sender,
-                        Arc::clone(connections),
-                    ))
+            let lm: LinkManagerUnicast = match link_kind {
+                LinkKind::Tls => {
+                    let manager = match &self.tls_connections {
+                        Some(limit) => tls::LinkManagerUnicastTls::with_connection_limit(sender, Arc::clone(limit)),
+                        None => tls::LinkManagerUnicastTls::new(sender),
+                    };
+                    Arc::new(manager.with_credential_reads(self.tls_credential_reads.clone()))
                 }
                 _ => LinkManagerBuilderUnicast::make(sender, endpoint)?,
             };
