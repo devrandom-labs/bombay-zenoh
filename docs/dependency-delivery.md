@@ -134,6 +134,14 @@ refresh work and callback shutdown in both build profiles.
 archive using the audited transport. The separate `matching-successor`
 selection retains the original SDK and transport versions and checksums.
 
+## Endpoint reprobe successor
+
+`endpoint-reprobe-successor` qualifies SDK `1.12.0` against the eight
+existing published support archives from `session-startup-successor`.
+`endpoint-reprobe-cohort` exercises the extracted SDK archive against its
+registry dependency graph alongside the runtime endpoint reprobe and
+connect-endpoint update tests.
+
 ## Review, merge and publication
 
 The controlled repository starts `main` at the exact upstream base. Corrections

@@ -41,7 +41,7 @@ class ConfigurationCohortEvidence(unittest.TestCase):
             candidates = {"zenoh-transport", "zenoh"}
             immutable = {"zenoh-config", "zenoh-plugin-trait", "zenoh-link", "zenoh-link-tls",
                          "zenoh-link-commons", "validated_struct", "validated_struct_macros"}
-        if kind is ReleaseKind.MATCHING_SUCCESSOR:
+        if kind in {ReleaseKind.MATCHING_SUCCESSOR, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR}:
             candidates = {"zenoh"}
             immutable = set(EDGES) - {"zenoh"}
         self.assertEqual(published_owners(kind), immutable)
@@ -93,6 +93,10 @@ class ConfigurationCohortEvidence(unittest.TestCase):
             self.assertEqual({name: archive["version"] for name, archive in ledger.items()}, {
                 "bombay-zenoh-link-tls": "1.11.0", "bombay-zenoh-link": "1.11.0",
                 "bombay-zenoh-transport": "1.10.10", "bombay-zenoh": "1.11.0",
+            })
+        if kind is ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR:
+            self.assertEqual({name: archive["version"] for name, archive in ledger.items()}, {
+                "bombay-zenoh": "1.12.0",
             })
         contents, checksums = {}, {}
         for owner in EDGES:
