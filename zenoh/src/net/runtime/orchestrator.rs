@@ -21,8 +21,10 @@ use std::{
 
 use futures::{prelude::*, stream::FuturesUnordered};
 use socket2::{Domain, Socket, Type};
+#[cfg(feature = "unstable")]
+use tokio::net::TcpStream;
 use tokio::{
-    net::{TcpStream, UdpSocket},
+    net::UdpSocket,
     sync::{futures::Notified, Mutex, Notify},
 };
 use tokio_util::sync::CancellationToken;
@@ -1543,6 +1545,7 @@ impl Runtime {
 }
 
 /// Result of probing configured priority connect endpoints on a live session.
+#[cfg(feature = "unstable")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EndpointReprobeOutcome {
     /// Already connected to the highest-priority configured endpoint.
@@ -1557,6 +1560,7 @@ pub enum EndpointReprobeOutcome {
     NoPreferredReachable { current: Option<String> },
 }
 
+#[cfg(feature = "unstable")]
 async fn probe_endpoint_reachable(endpoint: &EndPoint, timeout: Duration) -> bool {
     let protocol = endpoint.protocol().as_str();
     if matches!(protocol, "tcp" | "tls") {
@@ -1570,6 +1574,7 @@ async fn probe_endpoint_reachable(endpoint: &EndPoint, timeout: Duration) -> boo
     }
 }
 
+#[cfg(feature = "unstable")]
 fn clear_runtime_session_endpoints(transport: &zenoh_transport::unicast::TransportUnicast) {
     if let Ok(Some(cb)) = transport.get_callback() {
         if let Some(session) = cb.as_any().downcast_ref::<RuntimeSession>() {
@@ -1578,6 +1583,7 @@ fn clear_runtime_session_endpoints(transport: &zenoh_transport::unicast::Transpo
     }
 }
 
+#[cfg(feature = "unstable")]
 fn read_runtime_session_endpoints(
     transport: &zenoh_transport::unicast::TransportUnicast,
 ) -> Vec<EndPoint> {
@@ -1591,6 +1597,7 @@ fn read_runtime_session_endpoints(
     endpoints
 }
 
+#[cfg(feature = "unstable")]
 impl Runtime {
     fn configured_connect_endpoints(&self) -> Vec<EndPoint> {
         let guard = self.state.config.lock();
