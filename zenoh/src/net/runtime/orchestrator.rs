@@ -22,7 +22,7 @@ use std::{
 use futures::{prelude::*, stream::FuturesUnordered};
 use socket2::{Domain, Socket, Type};
 use tokio::{
-    net::UdpSocket,
+    net::{TcpStream, UdpSocket},
     sync::{futures::Notified, Mutex, Notify},
 };
 use tokio_util::sync::CancellationToken;
@@ -1542,6 +1542,250 @@ impl Runtime {
     }
 }
 
+/// Result of probing configured priority connect endpoints on a live session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndpointReprobeOutcome {
+    /// Already connected to the highest-priority configured endpoint.
+    AlreadyPreferred { endpoint: String },
+    /// Migrated the live session link to a higher-priority reachable endpoint
+    /// while preserving `ZenohId` and active declarations.
+    Migrated {
+        previous: Option<String>,
+        selected: String,
+    },
+    /// No higher-priority endpoint was reachable; kept current connectivity unchanged.
+    NoPreferredReachable { current: Option<String> },
+}
+
+async fn probe_endpoint_reachable(endpoint: &EndPoint, timeout: Duration) -> bool {
+    let protocol = endpoint.protocol().as_str();
+    if matches!(protocol, "tcp" | "tls") {
+        let addr = endpoint.address().as_str();
+        matches!(
+            tokio::time::timeout(timeout, TcpStream::connect(addr)).await,
+            Ok(Ok(_))
+        )
+    } else {
+        true
+    }
+}
+
+fn clear_runtime_session_endpoints(transport: &zenoh_transport::unicast::TransportUnicast) {
+    if let Ok(Some(cb)) = transport.get_callback() {
+        if let Some(session) = cb.as_any().downcast_ref::<RuntimeSession>() {
+            zwrite!(session.endpoints).clear();
+        }
+    }
+}
+
+fn read_runtime_session_endpoints(
+    transport: &zenoh_transport::unicast::TransportUnicast,
+) -> Vec<EndPoint> {
+    let Ok(Some(cb)) = transport.get_callback() else {
+        return Vec::new();
+    };
+    let Some(session) = cb.as_any().downcast_ref::<RuntimeSession>() else {
+        return Vec::new();
+    };
+    let endpoints = zread!(session.endpoints).iter().cloned().collect();
+    endpoints
+}
+
+impl Runtime {
+    fn configured_connect_endpoints(&self) -> Vec<EndPoint> {
+        let guard = self.state.config.lock();
+        let groups = guard
+            .connect()
+            .endpoints()
+            .get(self.state.whatami)
+            .cloned()
+            .unwrap_or_default();
+        let mut flat = Vec::new();
+        for group in groups {
+            flat.extend(group.flatten());
+        }
+        flat
+    }
+
+    /// Probe higher-priority configured connect endpoints and switch the live
+    /// session link when a more preferred endpoint is reachable, preserving
+    /// `ZenohId` and repropagating active declarations.
+    pub(crate) async fn reprobe_preferred_endpoints(
+        &self,
+        probe_timeout: Duration,
+    ) -> ZResult<EndpointReprobeOutcome> {
+        if self.is_closed() {
+            bail!("Session is closed");
+        }
+        let endpoints = self.configured_connect_endpoints();
+        if endpoints.is_empty() {
+            return Ok(EndpointReprobeOutcome::NoPreferredReachable { current: None });
+        }
+        let active_transports = self.manager().get_transports_unicast().await;
+        let mut current_index: Option<usize> = None;
+        let mut current_endpoint: Option<EndPoint> = None;
+        for transport in &active_transports {
+            for ep in read_runtime_session_endpoints(transport) {
+                if let Some(idx) = endpoints.iter().position(|configured| configured == &ep) {
+                    if current_index.is_none_or(|best| idx < best) {
+                        current_index = Some(idx);
+                        current_endpoint = Some(ep);
+                    }
+                }
+            }
+        }
+        if current_index == Some(0) {
+            return Ok(EndpointReprobeOutcome::AlreadyPreferred {
+                endpoint: endpoints[0].to_string(),
+            });
+        }
+        let search_limit = current_index.unwrap_or(endpoints.len());
+        let connect_timeout = probe_timeout.max(Duration::from_secs(2));
+        for candidate in &endpoints[..search_limit] {
+            if !probe_endpoint_reachable(candidate, probe_timeout).await {
+                continue;
+            }
+            if self.whatami() == WhatAmI::Client {
+                let previous = current_endpoint.as_ref().map(ToString::to_string);
+                let transports_to_close = self.manager().get_transports_unicast().await;
+                for transport in transports_to_close {
+                    clear_runtime_session_endpoints(&transport);
+                    let _ = transport.close().await;
+                }
+                match tokio::time::timeout(connect_timeout, self.peer_connector(candidate.clone()))
+                    .await
+                {
+                    Ok(Ok(())) => {
+                        return Ok(EndpointReprobeOutcome::Migrated {
+                            previous,
+                            selected: candidate.to_string(),
+                        });
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        if let Some(prev) = &current_endpoint {
+                            let _ = tokio::time::timeout(
+                                connect_timeout,
+                                self.peer_connector(prev.clone()),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            } else if matches!(
+                tokio::time::timeout(connect_timeout, self.peer_connector(candidate.clone())).await,
+                Ok(Ok(()))
+            ) {
+                return Ok(EndpointReprobeOutcome::Migrated {
+                    previous: current_endpoint.as_ref().map(ToString::to_string),
+                    selected: candidate.to_string(),
+                });
+            }
+        }
+        Ok(EndpointReprobeOutcome::NoPreferredReachable {
+            current: current_endpoint.map(|ep| ep.to_string()),
+        })
+    }
+
+    /// Replace configured connect endpoints at runtime and reconcile live
+    /// unicast transport links while preserving `ZenohId` and active
+    /// declarations.
+    pub(crate) async fn update_connect_endpoints(
+        &self,
+        raw_endpoints: Vec<String>,
+        probe_timeout: Duration,
+    ) -> ZResult<Option<String>> {
+        if self.is_closed() {
+            bail!("Session is closed");
+        }
+        if raw_endpoints.is_empty() {
+            bail!("Connect endpoints list cannot be empty");
+        }
+        let mut parsed = Vec::with_capacity(raw_endpoints.len());
+        for raw in &raw_endpoints {
+            parsed.push(EndPoint::from_str(raw)?);
+        }
+        let encoded = serde_json::to_string(&raw_endpoints)
+            .map_err(|err| zerror!("Failed to serialize connect endpoints: {}", err))?;
+        self.state
+            .config
+            .lock()
+            .insert_json5("connect/endpoints", &encoded)?;
+        self.state.config.notify("connect/endpoints");
+
+        let active_transports = self.manager().get_transports_unicast().await;
+        let connect_timeout = probe_timeout.max(Duration::from_secs(2));
+        if self.whatami() == WhatAmI::Client {
+            let mut already_preferred = false;
+            for transport in &active_transports {
+                let eps = read_runtime_session_endpoints(transport);
+                if eps.iter().any(|ep| ep == &parsed[0]) {
+                    already_preferred = true;
+                }
+            }
+            if already_preferred {
+                return Ok(Some(parsed[0].to_string()));
+            }
+            for transport in active_transports {
+                clear_runtime_session_endpoints(&transport);
+                let _ = transport.close().await;
+            }
+            for candidate in &parsed {
+                if !probe_endpoint_reachable(candidate, probe_timeout).await {
+                    continue;
+                }
+                if matches!(
+                    tokio::time::timeout(connect_timeout, self.peer_connector(candidate.clone()))
+                        .await,
+                    Ok(Ok(()))
+                ) {
+                    return Ok(Some(candidate.to_string()));
+                }
+            }
+            bail!(
+                "Unable to connect to any updated endpoint in {:?}",
+                raw_endpoints
+            );
+        } else {
+            let desired: HashSet<EndPoint> = parsed.iter().cloned().collect();
+            let mut already_open = HashSet::new();
+            for transport in active_transports {
+                let eps = read_runtime_session_endpoints(&transport);
+                if !eps.is_empty() && eps.iter().all(|ep| !desired.contains(ep)) {
+                    clear_runtime_session_endpoints(&transport);
+                    let _ = transport.close().await;
+                } else {
+                    for ep in eps {
+                        already_open.insert(ep);
+                    }
+                }
+            }
+            let mut selected = None;
+            for candidate in &parsed {
+                if already_open.contains(candidate) {
+                    if selected.is_none() {
+                        selected = Some(candidate.to_string());
+                    }
+                    continue;
+                }
+                if probe_endpoint_reachable(candidate, probe_timeout).await
+                    && matches!(
+                        tokio::time::timeout(
+                            connect_timeout,
+                            self.peer_connector(candidate.clone())
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    )
+                    && selected.is_none()
+                {
+                    selected = Some(candidate.to_string());
+                }
+            }
+            Ok(selected)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::time::{timeout, Duration};
@@ -1708,5 +1952,169 @@ mod tests {
             .expect("timed out waiting for loopback multicast packet")
             .unwrap();
         assert_eq!(&buf[..n], payload);
+    }
+
+    #[cfg(feature = "transport_tls")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_reprobes_higher_priority_endpoint_and_updates_endpoints_preserving_zid() {
+        use zenoh_core::Wait as _;
+
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_port = primary_listener.local_addr().unwrap().port();
+        drop(primary_listener);
+
+        let fallback_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_port = fallback_listener.local_addr().unwrap().port();
+        drop(fallback_listener);
+
+        let third_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let third_port = third_listener.local_addr().unwrap().port();
+        drop(third_listener);
+
+        let primary_ep = format!("tls/localhost:{primary_port}");
+        let fallback_ep = format!("tls/localhost:{fallback_port}");
+        let third_ep = format!("tls/localhost:{third_port}");
+
+        // Start only the fallback router initially.
+        let mut fallback_cfg = crate::api::session::tls_configuration();
+        fallback_cfg.insert_json5("mode", r#""router""#).unwrap();
+        fallback_cfg
+            .insert_json5("listen/endpoints", &format!(r#"["{fallback_ep}"]"#))
+            .unwrap();
+        let fallback_router = crate::open(fallback_cfg).await.unwrap();
+
+        // Client configured with [primary, fallback]: connects to fallback while primary is down.
+        let mut client_cfg = crate::api::session::tls_configuration();
+        client_cfg.insert_json5("mode", r#""client""#).unwrap();
+        client_cfg
+            .insert_json5(
+                "connect/endpoints",
+                &format!(r#"["{primary_ep}", "{fallback_ep}"]"#),
+            )
+            .unwrap();
+        let client = crate::open(client_cfg).await.unwrap();
+        let original_zid = client.zid();
+
+        // Declare a queryable BEFORE migrating; verify it continues working after fail-back.
+        let _qabl = client
+            .declare_queryable("bombay/reprobe/ping")
+            .callback(|query| {
+                let key = query.key_expr().clone();
+                let _ = query.reply(key, "pong").wait();
+            })
+            .await
+            .unwrap();
+
+        // While primary is still offline, reprobe keeps fallback untouched.
+        let before = client
+            .reprobe_preferred_endpoints(Duration::from_millis(150))
+            .await
+            .unwrap();
+        assert_eq!(
+            before,
+            EndpointReprobeOutcome::NoPreferredReachable {
+                current: Some(fallback_ep.clone())
+            }
+        );
+
+        // Bring primary router online and reprobe -> migrates cleanly while keeping ZenohId.
+        let mut primary_cfg = crate::api::session::tls_configuration();
+        primary_cfg.insert_json5("mode", r#""router""#).unwrap();
+        primary_cfg
+            .insert_json5("listen/endpoints", &format!(r#"["{primary_ep}"]"#))
+            .unwrap();
+        let primary_router = crate::open(primary_cfg).await.unwrap();
+
+        let migrated = client
+            .reprobe_preferred_endpoints(Duration::from_millis(500))
+            .await
+            .unwrap();
+        assert_eq!(
+            migrated,
+            EndpointReprobeOutcome::Migrated {
+                previous: Some(fallback_ep),
+                selected: primary_ep.clone(),
+            }
+        );
+        assert_eq!(client.zid(), original_zid);
+
+        // Second reprobe reports AlreadyPreferred.
+        let already = client
+            .reprobe_preferred_endpoints(Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(
+            already,
+            EndpointReprobeOutcome::AlreadyPreferred {
+                endpoint: primary_ep
+            }
+        );
+
+        // Queryable declared before migration is repropagated onto primary_router!
+        let mut pong = None;
+        for _ in 0..30 {
+            let replies = primary_router
+                .get("bombay/reprobe/ping")
+                .timeout(Duration::from_millis(500))
+                .await
+                .unwrap();
+            if let Ok(reply) = replies.recv_async().await {
+                pong = Some(
+                    reply
+                        .result()
+                        .unwrap()
+                        .payload()
+                        .try_to_string()
+                        .unwrap()
+                        .into_owned(),
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(pong.as_deref(), Some("pong"));
+
+        // Dynamic update_connect_endpoints switches cleanly to third_router with same ZenohId.
+        let mut third_cfg = crate::api::session::tls_configuration();
+        third_cfg.insert_json5("mode", r#""router""#).unwrap();
+        third_cfg
+            .insert_json5("listen/endpoints", &format!(r#"["{third_ep}"]"#))
+            .unwrap();
+        let third_router = crate::open(third_cfg).await.unwrap();
+
+        let updated = client
+            .update_connect_endpoints(vec![third_ep.clone()], Duration::from_millis(500))
+            .await
+            .unwrap();
+        assert_eq!(updated, Some(third_ep));
+        assert_eq!(client.zid(), original_zid);
+
+        let mut pong_third = None;
+        for _ in 0..30 {
+            let replies = third_router
+                .get("bombay/reprobe/ping")
+                .timeout(Duration::from_millis(500))
+                .await
+                .unwrap();
+            if let Ok(reply) = replies.recv_async().await {
+                pong_third = Some(
+                    reply
+                        .result()
+                        .unwrap()
+                        .payload()
+                        .try_to_string()
+                        .unwrap()
+                        .into_owned(),
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(pong_third.as_deref(), Some("pong"));
+
+        client.close().await.unwrap();
+        third_router.close().await.unwrap();
+        primary_router.close().await.unwrap();
+        fallback_router.close().await.unwrap();
     }
 }

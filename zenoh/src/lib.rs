@@ -380,6 +380,8 @@ pub mod session {
         info::SessionInfo,
         session::{open, Session, SessionClosedError, Undeclarable},
     };
+    #[zenoh_macros::unstable]
+    pub use crate::net::runtime::orchestrator::EndpointReprobeOutcome;
 }
 
 /// # Sample primitives

@@ -1064,6 +1064,40 @@ impl Session {
         self.0.runtime.get_config()
     }
 
+    /// Probe higher-priority configured connect endpoints and switch the live link.
+    ///
+    /// Switches to a higher-priority reachable endpoint while preserving
+    /// `ZenohId` and repropagating active declarations.
+    #[zenoh_macros::unstable]
+    pub async fn reprobe_preferred_endpoints(
+        &self,
+        probe_timeout: Duration,
+    ) -> ZResult<crate::net::runtime::orchestrator::EndpointReprobeOutcome> {
+        let runtime =
+            self.0.runtime.static_runtime().ok_or_else(|| {
+                zenoh_result::zerror!("Endpoint reprobing requires a native runtime")
+            })?;
+        runtime.reprobe_preferred_endpoints(probe_timeout).await
+    }
+
+    /// Replace configured connect endpoints at runtime and reconcile live links.
+    ///
+    /// Preserves `ZenohId` and active declarations across the updated connect set.
+    #[zenoh_macros::unstable]
+    pub async fn update_connect_endpoints(
+        &self,
+        endpoints: Vec<String>,
+        probe_timeout: Duration,
+    ) -> ZResult<Option<String>> {
+        let runtime =
+            self.0.runtime.static_runtime().ok_or_else(|| {
+                zenoh_result::zerror!("Endpoint updates require a native runtime")
+            })?;
+        runtime
+            .update_connect_endpoints(endpoints, probe_timeout)
+            .await
+    }
+
     /// Get a new Timestamp from a Zenoh [`Session`].
     ///
     /// The returned timestamp has the current time, with the Session's runtime [`ZenohId`].
