@@ -1961,7 +1961,7 @@ mod tests {
         assert_eq!(&buf[..n], payload);
     }
 
-    #[cfg(feature = "transport_tls")]
+    #[cfg(all(feature = "transport_tls", feature = "unstable"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn client_reprobes_higher_priority_endpoint_and_updates_endpoints_preserving_zid() {
         use zenoh_core::Wait as _;
