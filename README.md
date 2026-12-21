@@ -102,13 +102,17 @@ Published SDK `1.10.16` keeps one refresh worker per matching listener
 and shares one pending signal across updates. Listener removal closes the
 signal before releasing the callback. Dependency versions stay unchanged.
 
-Candidate SDK `1.11.0` adds `zenoh::open(config).start()` for applications
+Published SDK `1.11.0` adds `zenoh::open(config).start()` for applications
 that need to cancel and join startup. Call `opening.cancel()`, then await
 the same opening. An opening that already succeeded yields its session.
 Existing `.await` and `.wait()` callers retain their original behavior.
 TLS link and link `1.11.0` keep credential file reads owned across timeouts.
 Transport `1.10.10` joins incoming connection tasks before closing transports
 and reports the cause observed by a link when it closes.
+
+Candidate SDK `1.12.0` adds unstable runtime `Session::reprobe_preferred_endpoints`
+and `Session::update_connect_endpoints` on established client sessions while
+preserving `ZenohId` and active declarations. Dependency versions stay unchanged.
 
 Maintainers run both pinned profiles:
 

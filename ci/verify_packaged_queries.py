@@ -47,6 +47,7 @@ class QuerySourceProfile(enum.Enum):
     TLS_CREDENTIAL_COHORT = "tls-credential-cohort"
     MATCHING_COHORT = "matching-cohort"
     SESSION_STARTUP_COHORT = "session-startup-cohort"
+    ENDPOINT_REPROBE_COHORT = "endpoint-reprobe-cohort"
 
 
 def query_release_kind(source_profile, selected_kind):
@@ -56,7 +57,8 @@ def query_release_kind(source_profile, selected_kind):
                                      ReleaseKind.TLS_INGRESS_SUCCESSOR, ReleaseKind.RECEIVE_BUDGET_SUCCESSOR,
                                      ReleaseKind.TLS_LIFETIME_SUCCESSOR, ReleaseKind.TLS_TRANSMIT_SUCCESSOR,
                                      ReleaseKind.TLS_LISTENER_SUCCESSOR, ReleaseKind.TLS_CREDENTIAL_SUCCESSOR,
-                                     ReleaseKind.MATCHING_SUCCESSOR, ReleaseKind.SESSION_STARTUP_SUCCESSOR),
+                                     ReleaseKind.MATCHING_SUCCESSOR, ReleaseKind.SESSION_STARTUP_SUCCESSOR,
+                                     ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR),
         QuerySourceProfile.CONFIGURATION_COHORT: (ReleaseKind.CONFIGURATION_SUCCESSOR,),
         QuerySourceProfile.TLS_SECURITY_COHORT: (ReleaseKind.TLS_SECURITY_SUCCESSOR,),
         QuerySourceProfile.TLS_INGRESS_COHORT: (ReleaseKind.TLS_INGRESS_SUCCESSOR,),
@@ -67,6 +69,7 @@ def query_release_kind(source_profile, selected_kind):
         QuerySourceProfile.TLS_CREDENTIAL_COHORT: (ReleaseKind.TLS_CREDENTIAL_SUCCESSOR,),
         QuerySourceProfile.MATCHING_COHORT: (ReleaseKind.MATCHING_SUCCESSOR,),
         QuerySourceProfile.SESSION_STARTUP_COHORT: (ReleaseKind.SESSION_STARTUP_SUCCESSOR,),
+        QuerySourceProfile.ENDPOINT_REPROBE_COHORT: (ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,),
     }
     kind = allowed[source_profile][-1] if selected_kind is None else selected_kind
     assert kind in allowed[source_profile], "query source profile and release kind conflict"
@@ -178,7 +181,7 @@ def main():
             verify_query_profile(json.loads(resolved.stdout), manifest, candidates=candidates, release_kind=release_kind)
             execution_custody["Cargo.lock"] = (source / "Cargo.lock").read_bytes()
         default_tests = QUERY_TESTS
-        if release_kind is ReleaseKind.SESSION_STARTUP_SUCCESSOR:
+        if release_kind in {ReleaseKind.SESSION_STARTUP_SUCCESSOR, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR}:
             default_tests += (
                 "api::builders::session::startup::cancel_joins_bound_listener_and_retry_workers",
                 "api::builders::session::startup::dropping_pending_opening_releases_the_listener",

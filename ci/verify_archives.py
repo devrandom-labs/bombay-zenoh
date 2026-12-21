@@ -69,6 +69,7 @@ class ReleaseKind(enum.Enum):
     TLS_CREDENTIAL_SUCCESSOR = "tls-credential-successor"
     MATCHING_SUCCESSOR = "matching-successor"
     SESSION_STARTUP_SUCCESSOR = "session-startup-successor"
+    ENDPOINT_REPROBE_SUCCESSOR = "endpoint-reprobe-successor"
 
 
 RECEIVE_BUDGET_RELEASES = {
@@ -76,6 +77,7 @@ RECEIVE_BUDGET_RELEASES = {
     ReleaseKind.TLS_TRANSMIT_SUCCESSOR, ReleaseKind.TLS_LISTENER_SUCCESSOR,
     ReleaseKind.TLS_CREDENTIAL_SUCCESSOR,
     ReleaseKind.MATCHING_SUCCESSOR, ReleaseKind.SESSION_STARTUP_SUCCESSOR,
+    ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,
 }
 CONFIGURATION_RELEASES = {ReleaseKind.CONFIGURATION_SUCCESSOR} | RECEIVE_BUDGET_RELEASES
 TLS_INGRESS_RELEASES = {ReleaseKind.TLS_INGRESS_SUCCESSOR} | RECEIVE_BUDGET_RELEASES
@@ -135,6 +137,12 @@ def identity(owner):
 
 
 def published_dependencies(release_kind):
+    if release_kind is ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR:
+        return published_dependencies(ReleaseKind.SESSION_STARTUP_SUCCESSOR) | {
+            "zenoh-link-tls": "df86032f8f884847decc00b9d778669755e82aee9ba721d6a576c7ef43b1dd64",
+            "zenoh-link": "74390d4a3a075a732984b532086d016d6a5b47c7a2662fe88ef8a5d33a8c9460",
+            "zenoh-transport": "40b60186d27ae0cdd434b96e66848c13a31e8cd91c469dc8763720c357399138",
+        }
     if release_kind is ReleaseKind.SESSION_STARTUP_SUCCESSOR:
         previous = published_dependencies(ReleaseKind.MATCHING_SUCCESSOR)
         return {owner: previous[owner] for owner in published_owners(release_kind)}
@@ -166,6 +174,10 @@ def published_dependencies(release_kind):
 
 
 def published_revision(owner, release_kind):
+    if release_kind is ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR:
+        if owner in {"zenoh-link-tls", "zenoh-link", "zenoh-transport"}:
+            return "fe6ff6f2922cc19fee72ea1a0a620b59e18571c9"
+        return published_revision(owner, ReleaseKind.SESSION_STARTUP_SUCCESSOR)
     if release_kind is ReleaseKind.SESSION_STARTUP_SUCCESSOR:
         return published_revision(owner, ReleaseKind.MATCHING_SUCCESSOR)
     if release_kind is ReleaseKind.MATCHING_SUCCESSOR:
@@ -185,7 +197,7 @@ def published_revision(owner, release_kind):
 
 
 def published_owners(release_kind):
-    if release_kind is ReleaseKind.MATCHING_SUCCESSOR:
+    if release_kind in {ReleaseKind.MATCHING_SUCCESSOR, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR}:
         return set(EDGES) - {"zenoh"}
     if release_kind is ReleaseKind.TLS_LISTENER_SUCCESSOR:
         return set(EDGES) - TLS_SECURITY_CANDIDATES
@@ -205,6 +217,8 @@ def published_owners(release_kind):
 
 
 def version(owner, release_kind=ReleaseKind.INITIAL_COHORT):
+    if release_kind is ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR:
+        return "1.12.0" if owner == "zenoh" else version(owner, ReleaseKind.SESSION_STARTUP_SUCCESSOR)
     if release_kind is ReleaseKind.SESSION_STARTUP_SUCCESSOR:
         return {"zenoh-link-tls": "1.11.0", "zenoh-link": "1.11.0", "zenoh-transport": "1.10.10", "zenoh": "1.11.0"}.get(owner) or version(owner, ReleaseKind.MATCHING_SUCCESSOR)
     if release_kind is ReleaseKind.MATCHING_SUCCESSOR:
