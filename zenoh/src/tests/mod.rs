@@ -17,5 +17,56 @@ mod interceptor_cache;
 #[cfg(feature = "transport_tcp")]
 mod link_weights;
 
+#[cfg(all(feature = "transport_tls", feature = "unstable"))]
+mod peer_revocation;
 mod query_reply;
+#[cfg(all(feature = "transport_tls", feature = "unstable"))]
+mod response_final;
 mod session;
+
+#[cfg(all(feature = "transport_tls", feature = "unstable"))]
+use std::time::Duration;
+
+#[cfg(all(feature = "transport_tls", feature = "unstable"))]
+use zenoh_config::Config;
+
+#[cfg(all(feature = "transport_tls", feature = "unstable"))]
+use crate::{
+    handlers::FifoChannelHandler,
+    matching::{MatchingListener, MatchingStatus},
+    Session,
+};
+
+/// Opens a session listening on an ephemeral TLS port and returns it with its endpoint.
+#[cfg(all(feature = "transport_tls", feature = "unstable"))]
+async fn listen(mut config: Config) -> (Session, String) {
+    config
+        .insert_json5("listen/endpoints", r#"["tls/localhost:0"]"#)
+        .unwrap();
+    let session = crate::open(config).await.unwrap();
+    let locators = session.runtime().static_runtime().unwrap().get_locators();
+    let locator = locators.first().unwrap().to_string();
+    let endpoint = format!("tls/localhost:{}", locator.rsplit(':').next().unwrap());
+    (session, endpoint)
+}
+
+/// Opens a session connected to `endpoint`.
+#[cfg(all(feature = "transport_tls", feature = "unstable"))]
+async fn connect(mut config: Config, endpoint: &str) -> Session {
+    config
+        .insert_json5("connect/endpoints", &format!(r#"["{endpoint}"]"#))
+        .unwrap();
+    crate::open(config).await.unwrap()
+}
+
+#[cfg(all(feature = "transport_tls", feature = "unstable"))]
+async fn wait_matching(
+    listener: &MatchingListener<FifoChannelHandler<MatchingStatus>>,
+    matching: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while listener.recv_async().await.unwrap().matching() != matching {}
+    })
+    .await
+    .unwrap();
+}

@@ -717,7 +717,7 @@ validated_struct::validator! {
                     batch_size: BatchSize,
                     pub queue: #[derive(Default)]
                     QueueConf {
-                        /// The size of each priority queue indicates the number of batches a given queue can contain.
+                        /// The size of each priority queue indicates the number of batches a given queue can contain (min: 1) (max: 64).
                         /// The amount of memory being allocated for each queue is then SIZE_XXX * BATCH_SIZE.
                         /// In the case of the transport link MTU being smaller than the ZN_BATCH_SIZE,
                         /// then amount of memory being allocated for each queue is SIZE_XXX * LINK_MTU.
@@ -2272,6 +2272,35 @@ mod tests {
         let actual = serde_json::to_value(actual.unwrap()).unwrap();
         let expected = serde_json::to_value(expected).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn queue_size_is_bounded_between_1_and_64_batches() {
+        const PRIORITIES: [&str; 8] = [
+            "control",
+            "real_time",
+            "interactive_high",
+            "interactive_low",
+            "data_high",
+            "data",
+            "data_low",
+            "background",
+        ];
+        for priority in PRIORITIES {
+            for (size, accepted) in [(0, false), (1, true), (63, true), (64, true), (65, false)] {
+                let sizes = PRIORITIES
+                    .map(|p| format!("{p}: {}", if p == priority { size } else { 2 }))
+                    .join(", ");
+                let mut config = Config::default();
+                assert_eq!(
+                    config
+                        .insert_json5("transport/link/tx/queue/size", &format!("{{{sizes}}}"))
+                        .is_ok(),
+                    accepted,
+                    "{priority}: {size}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -110,9 +110,18 @@ TLS link and link `1.11.0` keep credential file reads owned across timeouts.
 Transport `1.10.10` joins incoming connection tasks before closing transports
 and reports the cause observed by a link when it closes.
 
-Candidate SDK `1.12.0` adds unstable runtime `Session::reprobe_preferred_endpoints`
+Published SDK `1.12.0` adds unstable runtime `Session::reprobe_preferred_endpoints`
 and `Session::update_connect_endpoints` on established client sessions while
 preserving `ZenohId` and active declarations. Dependency versions stay unchanged.
+
+Candidate SDK `1.13.0` never discards `ResponseFinal` under congestion, so a
+query whose replies are dropped still completes without waiting for its timeout.
+Each transmission priority queue accepts up to 64 batches instead of 16.
+Unstable `Session::revoke_peer_key_expr` stops forwarding intersecting
+publications to a directly connected peer, and
+`Session::clear_peer_key_expr_revocation` resumes them. Config and plugin trait
+are `1.10.6`, TLS link and link are `1.11.1`, and transport is `1.10.11`.
+Link commons stays at `1.10.3`.
 
 Maintainers run both pinned profiles:
 

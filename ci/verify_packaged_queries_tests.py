@@ -99,7 +99,8 @@ class PackagedQueryEvidence(unittest.TestCase):
                      ReleaseKind.RECEIVE_BUDGET_SUCCESSOR, ReleaseKind.TLS_LIFETIME_SUCCESSOR,
                      ReleaseKind.TLS_TRANSMIT_SUCCESSOR, ReleaseKind.TLS_LISTENER_SUCCESSOR,
                      ReleaseKind.TLS_CREDENTIAL_SUCCESSOR, ReleaseKind.MATCHING_SUCCESSOR,
-                     ReleaseKind.SESSION_STARTUP_SUCCESSOR, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR):
+                     ReleaseKind.SESSION_STARTUP_SUCCESSOR, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,
+                     ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR):
             manifest = Path("/tmp/packaged/Cargo.toml")
             owner = {"id": "owner", "manifest_path": str(manifest), "dependencies": []}
             expected_versions = {"zenoh-link-commons": "1.10.2", "zenoh-link-tls": "1.10.3",
@@ -152,6 +153,12 @@ class PackagedQueryEvidence(unittest.TestCase):
                 expected_sdk = "1.12.0"
                 selected = {"zenoh"}
                 immutable_owner = "bombay-zenoh-link-commons"
+            elif kind is ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR:
+                expected_versions = {"zenoh-config": "1.10.6", "zenoh-plugin-trait": "1.10.6",
+                                     "zenoh-link-tls": "1.11.1", "zenoh-link": "1.11.1", "zenoh-transport": "1.10.11"}
+                expected_sdk = "1.13.0"
+                selected = CONFIGURATION_CANDIDATES
+                immutable_owner = "bombay-zenoh-link-commons"
             self.assertEqual(selected - {"zenoh"}, set(expected_versions))
             sdk_version = version("zenoh", kind)
             self.assertEqual(sdk_version, expected_sdk)
@@ -200,7 +207,7 @@ class PackagedQueryEvidence(unittest.TestCase):
 
     def test_source_profiles_refuse_conflicting_release_kinds(self):
         registry_kind = query_release_kind(QuerySourceProfile.REGISTRY, None)
-        self.assertIs(registry_kind, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR)
+        self.assertIs(registry_kind, ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR)
         for profile, expected in ((QuerySourceProfile.CONFIGURATION_COHORT, ReleaseKind.CONFIGURATION_SUCCESSOR),
                                   (QuerySourceProfile.TLS_SECURITY_COHORT, ReleaseKind.TLS_SECURITY_SUCCESSOR),
                                   (QuerySourceProfile.TLS_INGRESS_COHORT, ReleaseKind.TLS_INGRESS_SUCCESSOR),
@@ -211,7 +218,9 @@ class PackagedQueryEvidence(unittest.TestCase):
                                   (QuerySourceProfile.TLS_CREDENTIAL_COHORT, ReleaseKind.TLS_CREDENTIAL_SUCCESSOR),
                                   (QuerySourceProfile.MATCHING_COHORT, ReleaseKind.MATCHING_SUCCESSOR),
                                   (QuerySourceProfile.SESSION_STARTUP_COHORT, ReleaseKind.SESSION_STARTUP_SUCCESSOR),
-                                  (QuerySourceProfile.ENDPOINT_REPROBE_COHORT, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR)):
+                                  (QuerySourceProfile.ENDPOINT_REPROBE_COHORT, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR),
+                                  (QuerySourceProfile.RESPONSE_FINAL_AND_TOPIC_REVOCATION_COHORT,
+                                   ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR)):
             default_kind = query_release_kind(profile, None)
             self.assertIs(default_kind, expected)
             for kind in ReleaseKind:

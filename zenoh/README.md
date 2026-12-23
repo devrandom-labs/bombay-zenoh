@@ -19,9 +19,19 @@ A session that already opened is returned to its owner. Dropping an
 unclaimed opening leaves cleanup running on the SDK executor. Existing
 `.await` and `.wait()` calls keep their synchronous behavior.
 
-Candidate SDK `1.12.0` adds unstable `Session::reprobe_preferred_endpoints`
+Published SDK `1.12.0` adds unstable `Session::reprobe_preferred_endpoints`
 and `Session::update_connect_endpoints` for client endpoint fail-back and
 retargeting without changing `ZenohId`. Dependency versions stay unchanged.
+
+Candidate SDK `1.13.0` never discards `ResponseFinal` under congestion: it waits
+up to `wait_before_close`, like any blocking message. Queries, replies and
+publications keep their configured congestion control. The maximum
+`transport/link/tx/queue/size` per priority rises from 16 to 64 batches; the
+defaults are unchanged. Unstable `Session::revoke_peer_key_expr` and
+`Session::clear_peer_key_expr_revocation` withhold and resume publications to a
+directly connected peer without closing its transport. The release pairs the SDK
+with Config and plugin trait `1.10.6`, TLS link and link `1.11.1`, and transport
+`1.10.11`.
 
 The existing `internal`, `internal_config`, `unstable` and `test` flags are
 retained maintainer interfaces. Cargo consumers can enable them, but they are

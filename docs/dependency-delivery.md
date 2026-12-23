@@ -142,6 +142,18 @@ existing published support archives from `session-startup-successor`.
 registry dependency graph alongside the runtime endpoint reprobe and
 connect-endpoint update tests.
 
+## Response final and topic revocation successor
+
+`response-final-and-topic-revocation-successor` verifies Config and plugin
+trait `1.10.6`, TLS link and link `1.11.1`, transport `1.10.11`, and SDK `1.13.0`
+in dependency order. The queue ceiling belongs to Config, so every owner that
+pins Config exactly is repackaged. Link commons `1.10.3` and both
+validated-struct `2.2.0` packages use their verified published archives.
+`response-final-and-topic-revocation-cohort` tests the extracted SDK with the
+five audited dependency candidates and the packaged Config queue bounds. The
+source gate exercises query completion under Drop and BlockFirst congestion
+and per-peer key expression revocation in both build profiles.
+
 ## Review, merge and publication
 
 The controlled repository starts `main` at the exact upstream base. Corrections

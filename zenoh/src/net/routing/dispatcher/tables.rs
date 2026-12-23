@@ -11,6 +11,8 @@
 // Contributors:
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
+#[cfg(feature = "unstable")]
+use std::collections::{hash_map::Entry, HashSet};
 use std::{
     borrow::Cow,
     cell::OnceCell,
@@ -26,6 +28,8 @@ use std::{
 use uhlc::HLC;
 use zenoh_config::{unwrap_or_default, Config};
 use zenoh_keyexpr::keyexpr;
+#[cfg(feature = "unstable")]
+use zenoh_keyexpr::OwnedKeyExpr;
 use zenoh_protocol::{
     core::{Bound, ExprId, Region, WireExpr, ZenohIdProto},
     network::Mapping,
@@ -145,6 +149,10 @@ pub(crate) struct TablesData {
 
     pub(crate) hats: RegionMap<HatTablesData>,
     pub(crate) routes_version: RoutesVersion,
+
+    /// Key expressions whose publications are withheld from the given peers.
+    #[cfg(feature = "unstable")]
+    pub(crate) peer_revocations: HashMap<ZenohIdProto, HashSet<OwnedKeyExpr>>,
 }
 
 impl Debug for TablesData {
@@ -210,6 +218,8 @@ impl TablesData {
             #[cfg(feature = "stats")]
             stats,
             routes_version: 0,
+            #[cfg(feature = "unstable")]
+            peer_revocations: HashMap::new(),
         })
     }
 
@@ -247,6 +257,46 @@ impl TablesData {
             0 => Some(&self.root_res),
             expr_id => face.get_sent_mapping(expr_id, mapping),
         }
+    }
+
+    #[cfg(feature = "unstable")]
+    pub(crate) fn revoke_peer_key_expr(
+        &mut self,
+        peer: ZenohIdProto,
+        key_expr: OwnedKeyExpr,
+    ) -> bool {
+        self.peer_revocations
+            .entry(peer)
+            .or_default()
+            .insert(key_expr)
+    }
+
+    #[cfg(feature = "unstable")]
+    pub(crate) fn clear_peer_key_expr_revocation(
+        &mut self,
+        peer: ZenohIdProto,
+        key_expr: &keyexpr,
+    ) -> bool {
+        let Entry::Occupied(mut revoked) = self.peer_revocations.entry(peer) else {
+            return false;
+        };
+        let cleared = revoked.get_mut().remove(key_expr);
+        if revoked.get().is_empty() {
+            revoked.remove();
+        }
+        cleared
+    }
+
+    /// Whether publications on `expr` are withheld from `peer`.
+    ///
+    /// Publications on an invalid key expression are withheld from any peer having revocations.
+    #[cfg(feature = "unstable")]
+    #[inline]
+    pub(crate) fn is_push_revoked(&self, peer: &ZenohIdProto, expr: &RoutingExpr) -> bool {
+        self.peer_revocations.get(peer).is_some_and(|revoked| {
+            expr.key_expr()
+                .is_none_or(|key_expr| revoked.iter().any(|r| r.intersects(key_expr)))
+        })
     }
 
     pub(crate) fn new_face_id(&mut self) -> FaceId {

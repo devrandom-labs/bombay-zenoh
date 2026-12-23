@@ -265,7 +265,8 @@ impl Default for LinkTxConf {
 
 impl QueueSizeConf {
     pub const MIN: usize = 1;
-    pub const MAX: usize = 16;
+    // Must be a power of two: it is the capacity of the transmission pipeline ring buffers.
+    pub const MAX: usize = 64;
 }
 
 impl Default for QueueSizeConf {

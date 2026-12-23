@@ -18,8 +18,8 @@ on:
         description: Exact reviewed successor closure (resume retains its original cohort)
         required: true
         type: choice
-        default: endpoint-reprobe-successor
-        options: [endpoint-reprobe-successor, session-startup-successor, matching-successor, tls-credential-successor, tls-listener-successor, tls-transmit-successor, tls-lifetime-successor, receive-budget-successor, tls-ingress-successor, tls-security-successor, configuration-successor, zenoh-successor]
+        default: response-final-and-topic-revocation-successor
+        options: [response-final-and-topic-revocation-successor, endpoint-reprobe-successor, session-startup-successor, matching-successor, tls-credential-successor, tls-listener-successor, tls-transmit-successor, tls-lifetime-successor, receive-budget-successor, tls-ingress-successor, tls-security-successor, configuration-successor, zenoh-successor]
 
 permissions:
   contents: read

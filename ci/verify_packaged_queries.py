@@ -48,6 +48,7 @@ class QuerySourceProfile(enum.Enum):
     MATCHING_COHORT = "matching-cohort"
     SESSION_STARTUP_COHORT = "session-startup-cohort"
     ENDPOINT_REPROBE_COHORT = "endpoint-reprobe-cohort"
+    RESPONSE_FINAL_AND_TOPIC_REVOCATION_COHORT = "response-final-and-topic-revocation-cohort"
 
 
 def query_release_kind(source_profile, selected_kind):
@@ -58,7 +59,8 @@ def query_release_kind(source_profile, selected_kind):
                                      ReleaseKind.TLS_LIFETIME_SUCCESSOR, ReleaseKind.TLS_TRANSMIT_SUCCESSOR,
                                      ReleaseKind.TLS_LISTENER_SUCCESSOR, ReleaseKind.TLS_CREDENTIAL_SUCCESSOR,
                                      ReleaseKind.MATCHING_SUCCESSOR, ReleaseKind.SESSION_STARTUP_SUCCESSOR,
-                                     ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR),
+                                     ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,
+                                     ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR),
         QuerySourceProfile.CONFIGURATION_COHORT: (ReleaseKind.CONFIGURATION_SUCCESSOR,),
         QuerySourceProfile.TLS_SECURITY_COHORT: (ReleaseKind.TLS_SECURITY_SUCCESSOR,),
         QuerySourceProfile.TLS_INGRESS_COHORT: (ReleaseKind.TLS_INGRESS_SUCCESSOR,),
@@ -70,6 +72,8 @@ def query_release_kind(source_profile, selected_kind):
         QuerySourceProfile.MATCHING_COHORT: (ReleaseKind.MATCHING_SUCCESSOR,),
         QuerySourceProfile.SESSION_STARTUP_COHORT: (ReleaseKind.SESSION_STARTUP_SUCCESSOR,),
         QuerySourceProfile.ENDPOINT_REPROBE_COHORT: (ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,),
+        QuerySourceProfile.RESPONSE_FINAL_AND_TOPIC_REVOCATION_COHORT: (
+            ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,),
     }
     kind = allowed[source_profile][-1] if selected_kind is None else selected_kind
     assert kind in allowed[source_profile], "query source profile and release kind conflict"
@@ -181,7 +185,8 @@ def main():
             verify_query_profile(json.loads(resolved.stdout), manifest, candidates=candidates, release_kind=release_kind)
             execution_custody["Cargo.lock"] = (source / "Cargo.lock").read_bytes()
         default_tests = QUERY_TESTS
-        if release_kind in {ReleaseKind.SESSION_STARTUP_SUCCESSOR, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR}:
+        if release_kind in {ReleaseKind.SESSION_STARTUP_SUCCESSOR, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,
+                            ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR}:
             default_tests += (
                 "api::builders::session::startup::cancel_joins_bound_listener_and_retry_workers",
                 "api::builders::session::startup::dropping_pending_opening_releases_the_listener",
@@ -245,6 +250,9 @@ def main():
                 configuration = directory / "Cargo.toml"
             corpus = Path(os.environ["BOMBAY_YAML_SOURCE_CORPUS"])
             corpus_hash = hashlib.sha256(corpus.read_bytes()).hexdigest()
+            queue_tests = ()
+            if release_kind is ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR:
+                queue_tests = ("tests::queue_size_is_bounded_between_1_and_64_batches",)
             for enabled, feature_arguments, configuration_tests in (
                 ([], [], (
                     "tests::yaml_files_preserve_complete_deployment_configuration",
@@ -256,7 +264,7 @@ def main():
                     "include::yaml_include_tests::yaml_includes_preserve_structural_io_cycle_and_extension_refusals",
                     "retained_query_limits_preserve_validated_inputs",
                     "tests::yaml_flow_document_preserves_the_actual_configuration_corpus",
-                )),
+                ) + queue_tests),
                 (["unstable"], ["--features", "unstable"], ("tests::toml_files_preserve_complete_configuration",)),
             ):
                 arguments = ["cargo", "metadata", "--manifest-path", str(configuration), "--locked", "--format-version", "1"] + feature_arguments

@@ -70,6 +70,7 @@ class ReleaseKind(enum.Enum):
     MATCHING_SUCCESSOR = "matching-successor"
     SESSION_STARTUP_SUCCESSOR = "session-startup-successor"
     ENDPOINT_REPROBE_SUCCESSOR = "endpoint-reprobe-successor"
+    RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR = "response-final-and-topic-revocation-successor"
 
 
 RECEIVE_BUDGET_RELEASES = {
@@ -78,6 +79,7 @@ RECEIVE_BUDGET_RELEASES = {
     ReleaseKind.TLS_CREDENTIAL_SUCCESSOR,
     ReleaseKind.MATCHING_SUCCESSOR, ReleaseKind.SESSION_STARTUP_SUCCESSOR,
     ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,
+    ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,
 }
 CONFIGURATION_RELEASES = {ReleaseKind.CONFIGURATION_SUCCESSOR} | RECEIVE_BUDGET_RELEASES
 TLS_INGRESS_RELEASES = {ReleaseKind.TLS_INGRESS_SUCCESSOR} | RECEIVE_BUDGET_RELEASES
@@ -137,6 +139,9 @@ def identity(owner):
 
 
 def published_dependencies(release_kind):
+    if release_kind is ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR:
+        previous = published_dependencies(ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR)
+        return {owner: previous[owner] for owner in published_owners(release_kind)}
     if release_kind is ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR:
         return published_dependencies(ReleaseKind.SESSION_STARTUP_SUCCESSOR) | {
             "zenoh-link-tls": "df86032f8f884847decc00b9d778669755e82aee9ba721d6a576c7ef43b1dd64",
@@ -174,6 +179,8 @@ def published_dependencies(release_kind):
 
 
 def published_revision(owner, release_kind):
+    if release_kind is ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR:
+        return published_revision(owner, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR)
     if release_kind is ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR:
         if owner in {"zenoh-link-tls", "zenoh-link", "zenoh-transport"}:
             return "fe6ff6f2922cc19fee72ea1a0a620b59e18571c9"
@@ -217,6 +224,12 @@ def published_owners(release_kind):
 
 
 def version(owner, release_kind=ReleaseKind.INITIAL_COHORT):
+    if release_kind is ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR:
+        return {
+            "zenoh-config": "1.10.6", "zenoh-plugin-trait": "1.10.6",
+            "zenoh-link-tls": "1.11.1", "zenoh-link": "1.11.1",
+            "zenoh-transport": "1.10.11", "zenoh": "1.13.0",
+        }.get(owner) or version(owner, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR)
     if release_kind is ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR:
         return "1.12.0" if owner == "zenoh" else version(owner, ReleaseKind.SESSION_STARTUP_SUCCESSOR)
     if release_kind is ReleaseKind.SESSION_STARTUP_SUCCESSOR:

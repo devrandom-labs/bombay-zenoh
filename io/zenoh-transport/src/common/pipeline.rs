@@ -35,7 +35,7 @@ use zenoh_core::zlock;
 use zenoh_link::LinkUnicast;
 use zenoh_protocol::{
     core::Priority,
-    network::{NetworkMessageExt, NetworkMessageRef},
+    network::{NetworkBodyRef, NetworkMessageExt, NetworkMessageRef},
     transport::{
         fragment,
         fragment::FragmentHeader,
@@ -56,6 +56,18 @@ use crate::common::batch::BatchConfig;
 type BoxedWBatch = Box<WBatch>;
 
 const RBLEN: usize = QueueSizeConf::MAX;
+
+/// Whether `msg` may be discarded under congestion.
+///
+/// `ResponseFinal` inherits the QoS of its query but is never droppable: it is the only signal
+/// that completes the query, so losing it leaves the querier waiting until its timeout.
+///
+/// This is enforced here rather than in `NetworkMessageExt::is_droppable` because the published
+/// transport depends on the upstream `zenoh-protocol`.
+#[inline]
+pub(crate) fn is_droppable(msg: NetworkMessageRef) -> bool {
+    !matches!(msg.body, NetworkBodyRef::ResponseFinal(_)) && msg.is_droppable()
+}
 
 // Inner structure to reuse serialization batches
 struct StageInRefill {
@@ -891,7 +903,7 @@ impl TransmissionPipelineProducer {
         };
 
         // If message is droppable, compute a deadline after which the sample could be dropped
-        let (wait_time, max_wait_time) = if msg.is_droppable() {
+        let (wait_time, max_wait_time) = if is_droppable(msg) {
             // Checked if we are blocked on the priority queue and we drop directly the message
             if self.status.is_congested(priority) {
                 return Ok(false);
@@ -907,7 +919,7 @@ impl TransmissionPipelineProducer {
         // Lock the channel. We are the only one that will be writing on it.
         let mut queue = zlock!(self.stage_in[idx]);
         // Check again for congestion in case it happens when blocking on the mutex.
-        if msg.is_droppable() && self.status.is_congested(priority) {
+        if is_droppable(msg) && self.status.is_congested(priority) {
             return Ok(false);
         }
         let mut sent = queue.push_network_message(msg, priority, &mut deadline)?;
@@ -1148,9 +1160,10 @@ mod tests {
     use zenoh_codec::{RCodec, Zenoh080};
     use zenoh_config::{QueueAllocConf, QueueAllocMode};
     use zenoh_protocol::{
-        core::{Bits, CongestionControl, Priority},
-        network::{ext, NetworkMessage, Push},
+        core::{Bits, CongestionControl, Priority, Reliability},
+        network::{ext, NetworkBody, NetworkMessage, Push, Request, Response, ResponseFinal},
         transport::{BatchSize, Fragment, Frame, TransportBody, TransportSn},
+        zenoh::{ConsolidationMode, Put, Query, Reply, RequestBody, ResponseBody},
     };
     use zenoh_result::ZResult;
 
@@ -1537,6 +1550,137 @@ mod tests {
             assert!(producer.push_network_message(message.as_ref()).is_err());
         }
 
+        Ok(())
+    }
+
+    const DROP: CongestionControl = CongestionControl::Drop;
+
+    fn response(rid: u32, payload_size: usize) -> NetworkMessage {
+        NetworkBody::Response(Response {
+            rid,
+            wire_expr: "test".into(),
+            payload: ResponseBody::Reply(Reply {
+                consolidation: ConsolidationMode::DEFAULT,
+                ext_unknown: vec![],
+                payload: Put {
+                    payload: vec![0_u8; payload_size].into(),
+                    ..Put::default()
+                }
+                .into(),
+            }),
+            ext_qos: ext::QoSType::new(Priority::DEFAULT, DROP, false),
+            ext_tstamp: None,
+            ext_respid: None,
+            ext_ts_stack: None,
+        })
+        .into()
+    }
+
+    fn response_final(rid: u32) -> NetworkMessage {
+        NetworkBody::ResponseFinal(ResponseFinal {
+            rid,
+            ext_qos: ext::QoSType::new(Priority::DEFAULT, DROP, false),
+            ext_tstamp: None,
+        })
+        .into()
+    }
+
+    #[test]
+    fn only_response_final_ignores_drop_congestion_control() {
+        let push = NetworkMessage::from(Push {
+            wire_expr: "test".into(),
+            ext_qos: ext::QoSType::new(Priority::DEFAULT, DROP, false),
+            ..Push::from(vec![0_u8; 8])
+        });
+        let request = NetworkMessage::from(NetworkBody::Request(Request {
+            id: 1,
+            wire_expr: "test".into(),
+            ext_qos: ext::QoSType::new(Priority::DEFAULT, DROP, false),
+            ext_tstamp: None,
+            ext_nodeid: ext::NodeIdType::DEFAULT,
+            ext_target: Default::default(),
+            ext_budget: None,
+            ext_timeout: None,
+            ext_ts_stack: None,
+            payload: RequestBody::Query(Query::default()),
+        }));
+
+        for reliability in [Reliability::Reliable, Reliability::BestEffort] {
+            let droppable = |msg: &NetworkMessage| {
+                is_droppable(NetworkMessageRef {
+                    reliability,
+                    ..msg.as_ref()
+                })
+            };
+            assert!(!droppable(&response_final(1)), "{reliability:?}");
+            assert!(droppable(&response(1, 8)), "{reliability:?}");
+            assert!(droppable(&request), "{reliability:?}");
+            assert!(droppable(&push), "{reliability:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn response_final_survives_congestion_without_wait_before_drop() -> ZResult<()> {
+        const RID: u32 = 7;
+
+        let config = TransmissionPipelineConf {
+            wait_before_drop: Duration::ZERO,
+            max_wait_before_drop_fragments: Duration::ZERO,
+            ..CONFIG_NOT_STREAMED
+        };
+        let priorities = vec![TransportPriorityTx::make(Bits::from(TransportSn::MAX))?];
+        let (producer, mut consumer) = TransmissionPipeline::make(config, &priorities, false);
+
+        // The only batch is taken by the first reply, so the second one is dropped and
+        // leaves the queue flagged as congested.
+        let reply = response(RID, usize::from(BatchSize::MAX / 2));
+        assert!(producer.push_network_message(reply.as_ref())?);
+        assert!(!producer.push_network_message(reply.as_ref())?);
+        assert!(producer.status.is_congested(Priority::DEFAULT));
+
+        // Keep a producer alive: the consumer stops pulling as soon as the last one is dropped.
+        let final_producer = producer.clone();
+        let pushing = task::spawn_blocking(move || {
+            final_producer.push_network_message(response_final(RID).as_ref())
+        });
+
+        let mut received = vec![];
+        timeout(Duration::from_secs(10), async {
+            while !matches!(received.last(), Some(NetworkBody::ResponseFinal(_))) {
+                let (batch, priority) = consumer.pull().await.unwrap();
+                let mut reader = batch.as_slice().reader();
+                while let Ok(TransportMessage { body, .. }) = Zenoh080::new().read(&mut reader) {
+                    let TransportBody::Frame(Frame { payload, .. }) = body else {
+                        panic!("unexpected transport message: {body:?}");
+                    };
+                    received.extend(payload.into_iter().map(|msg| msg.body));
+                }
+                consumer.refill(batch, priority);
+            }
+        })
+        .await?;
+
+        assert!(timeout(TIMEOUT, pushing).await???);
+        assert_eq!(received, [reply.body, response_final(RID).body]);
+        Ok(())
+    }
+
+    #[test]
+    fn pipeline_accepts_the_maximum_queue_size() -> ZResult<()> {
+        let config = TransmissionPipelineConf {
+            queue_size: [QueueSizeConf::MAX; Priority::NUM],
+            wait_before_drop: Duration::ZERO,
+            ..CONFIG_NOT_STREAMED
+        };
+        let priorities = vec![TransportPriorityTx::make(Bits::from(TransportSn::MAX))?];
+        let (producer, _consumer) = TransmissionPipeline::make(config, &priorities, false);
+
+        // One reply per batch and nobody consuming: exactly one queue worth of replies fits.
+        let reply = response(1, usize::from(BatchSize::MAX / 2));
+        for _ in 0..QueueSizeConf::MAX {
+            assert!(producer.push_network_message(reply.as_ref())?);
+        }
+        assert!(!producer.push_network_message(reply.as_ref())?);
         Ok(())
     }
 }

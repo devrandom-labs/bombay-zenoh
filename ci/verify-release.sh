@@ -4,7 +4,7 @@ set -euo pipefail
 PYTHONDONTWRITEBYTECODE=1 python3 ci/release_cohort_tests.py
 
 # This entrypoint must run through the repository's pinned Nix development shell.
-release_kind="${RELEASE_KIND:-endpoint-reprobe-successor}"
+release_kind="${RELEASE_KIND:-response-final-and-topic-revocation-successor}"
 release_packages=(
   bombay-validated-struct-macros bombay-validated-struct
   bombay-zenoh-link-commons bombay-zenoh-config bombay-zenoh-link-tls
@@ -50,7 +50,25 @@ for profile in debug release; do
     api::session::query_identifiers::accepted_queries_keep_their_reply_consumer_at_identifier_exhaustion -- --exact
   cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
     --no-default-features --features transport_tls api::session::query_retirement:: -- --nocapture
-  if [[ "$release_kind" == endpoint-reprobe-successor ]]; then
+  if [[ "$release_kind" == response-final-and-topic-revocation-successor ]]; then
+    response_final_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
+      --no-default-features --features transport_tls,unstable \
+      tests::response_final:: -- --test-threads=1)
+    printf '%s\n' "$response_final_output"
+    [[ "$response_final_output" == *'test tests::response_final::congested_drop_queries_complete_without_timing_out ... ok'* ]]
+    [[ "$response_final_output" == *'test tests::response_final::congested_block_first_queries_complete_without_timing_out ... ok'* ]]
+    [[ "$response_final_output" == *'test result: ok. 2 passed; 0 failed; 0 ignored;'* ]]
+    revocation_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
+      --no-default-features --features transport_tls,unstable \
+      tests::peer_revocation:: -- --test-threads=1)
+    printf '%s\n' "$revocation_output"
+    [[ "$revocation_output" == *'test tests::peer_revocation::router_withholds_only_the_revoked_key_from_the_revoked_peer ... ok'* ]]
+    [[ "$revocation_output" == *'test tests::peer_revocation::publisher_revocation_matches_by_intersection_and_survives_reconnection ... ok'* ]]
+    [[ "$revocation_output" == *'test tests::peer_revocation::revocation_is_relative_to_the_session_namespace ... ok'* ]]
+    [[ "$revocation_output" == *'test result: ok. 3 passed; 0 failed; 0 ignored;'* ]]
+  fi
+  if [[ "$release_kind" == endpoint-reprobe-successor ||
+        "$release_kind" == response-final-and-topic-revocation-successor ]]; then
     reprobe_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls,unstable \
       net::runtime::orchestrator::tests::client_reprobes_higher_priority_endpoint_and_updates_endpoints_preserving_zid -- --exact)
@@ -58,13 +76,16 @@ for profile in debug release; do
     [[ "$reprobe_output" == *'test net::runtime::orchestrator::tests::client_reprobes_higher_priority_endpoint_and_updates_endpoints_preserving_zid ... ok'* ]]
     [[ "$reprobe_output" == *'test result: ok. 1 passed; 0 failed; 0 ignored;'* ]]
   fi
-  if [[ "$release_kind" == session-startup-successor || "$release_kind" == endpoint-reprobe-successor ]]; then
+  if [[ "$release_kind" == session-startup-successor || "$release_kind" == endpoint-reprobe-successor ||
+        "$release_kind" == response-final-and-topic-revocation-successor ]]; then
     startup_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls api::builders::session::startup::)
     printf '%s\n' "$startup_output"
     [[ "$startup_output" == *'test result: ok. 9 passed; 0 failed; 0 ignored;'* ]]
   fi
-  if [[ "$release_kind" == matching-successor || "$release_kind" == session-startup-successor || "$release_kind" == endpoint-reprobe-successor ]]; then
+  if [[ "$release_kind" == matching-successor || "$release_kind" == session-startup-successor ||
+        "$release_kind" == endpoint-reprobe-successor ||
+        "$release_kind" == response-final-and-topic-revocation-successor ]]; then
     matching_status=0
     matching_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls \
@@ -78,7 +99,8 @@ for profile in debug release; do
   if [[ "$release_kind" == receive-budget-successor || "$release_kind" == tls-lifetime-successor ||
         "$release_kind" == tls-transmit-successor || "$release_kind" == tls-listener-successor ||
         "$release_kind" == tls-credential-successor || "$release_kind" == matching-successor ||
-        "$release_kind" == session-startup-successor || "$release_kind" == endpoint-reprobe-successor ]]; then
+        "$release_kind" == session-startup-successor || "$release_kind" == endpoint-reprobe-successor ||
+        "$release_kind" == response-final-and-topic-revocation-successor ]]; then
     receive_budget_status=0
     receive_budget_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls,unstable \
@@ -92,7 +114,8 @@ for profile in debug release; do
   if [[ "$release_kind" == tls-lifetime-successor || "$release_kind" == tls-transmit-successor ||
         "$release_kind" == tls-listener-successor || "$release_kind" == tls-credential-successor ||
         "$release_kind" == matching-successor || "$release_kind" == session-startup-successor ||
-        "$release_kind" == endpoint-reprobe-successor ]]; then
+        "$release_kind" == endpoint-reprobe-successor ||
+        "$release_kind" == response-final-and-topic-revocation-successor ]]; then
     tls_connections_status=0
     tls_connections_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls,unstable \
@@ -171,6 +194,10 @@ case "$release_kind" in
   endpoint-reprobe-successor)
     successor_packages=(bombay-zenoh)
     source_profile=endpoint-reprobe-cohort ;;
+  response-final-and-topic-revocation-successor)
+    successor_packages=(bombay-zenoh-config bombay-zenoh-link-tls
+      bombay-zenoh-plugin-trait bombay-zenoh-link bombay-zenoh-transport bombay-zenoh)
+    source_profile=response-final-and-topic-revocation-cohort ;;
   matching-successor)
     successor_packages=(bombay-zenoh)
     source_profile=matching-cohort ;;

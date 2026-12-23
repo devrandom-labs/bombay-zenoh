@@ -1098,6 +1098,62 @@ impl Session {
             .await
     }
 
+    /// Immediately stop forwarding publications intersecting `key_expr` to the peer `zid`.
+    ///
+    /// Only the `put` and `delete` samples sent *to* this peer are withheld. Its transport, its
+    /// declarations, its other subscriptions, its own publications and all queries and replies
+    /// are left untouched. Samples published or received after this function returns are never
+    /// forwarded; samples already being routed or transmitted may still be delivered.
+    ///
+    /// The revocation applies to a peer *directly connected* to this session's runtime, whether
+    /// the samples are published locally or routed: it has to be set on each node the peer can
+    /// receive the publications from. It does not cover multicast transports, whose members
+    /// cannot be addressed individually. It is not persisted in the configuration, but it does
+    /// outlive the connection: it still holds if the same `zid` reconnects.
+    ///
+    /// Returns `false` if this exact key expression was already revoked for this peer.
+    #[zenoh_macros::unstable]
+    pub fn revoke_peer_key_expr<'b, TryIntoKeyExpr>(
+        &self,
+        zid: ZenohId,
+        key_expr: TryIntoKeyExpr,
+    ) -> ZResult<bool>
+    where
+        TryIntoKeyExpr: TryInto<KeyExpr<'b>>,
+        <TryIntoKeyExpr as TryInto<KeyExpr<'b>>>::Error: Into<zenoh_result::Error>,
+    {
+        let key_expr = key_expr.try_into().map_err(Into::into)?;
+        let runtime =
+            self.0.runtime.static_runtime().ok_or_else(|| {
+                zenoh_result::zerror!("Peer revocation requires a native runtime")
+            })?;
+        Ok(runtime.revoke_peer_key_expr(zid, &key_expr))
+    }
+
+    /// Resume forwarding publications withheld by [`Session::revoke_peer_key_expr`].
+    ///
+    /// `key_expr` must be the one passed to [`Session::revoke_peer_key_expr`]: clearing
+    /// `topic/a` has no effect on a revocation of `topic/*`.
+    ///
+    /// Returns `false` if this exact key expression was not revoked for this peer.
+    #[zenoh_macros::unstable]
+    pub fn clear_peer_key_expr_revocation<'b, TryIntoKeyExpr>(
+        &self,
+        zid: ZenohId,
+        key_expr: TryIntoKeyExpr,
+    ) -> ZResult<bool>
+    where
+        TryIntoKeyExpr: TryInto<KeyExpr<'b>>,
+        <TryIntoKeyExpr as TryInto<KeyExpr<'b>>>::Error: Into<zenoh_result::Error>,
+    {
+        let key_expr = key_expr.try_into().map_err(Into::into)?;
+        let runtime =
+            self.0.runtime.static_runtime().ok_or_else(|| {
+                zenoh_result::zerror!("Peer revocation requires a native runtime")
+            })?;
+        Ok(runtime.clear_peer_key_expr_revocation(zid, &key_expr))
+    }
+
     /// Get a new Timestamp from a Zenoh [`Session`].
     ///
     /// The returned timestamp has the current time, with the Session's runtime [`ZenohId`].

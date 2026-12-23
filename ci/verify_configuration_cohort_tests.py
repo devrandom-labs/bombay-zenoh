@@ -28,7 +28,8 @@ class ConfigurationCohortEvidence(unittest.TestCase):
         })
 
     def test_actual_successor_closure_and_custody_denials(self):
-        kind = ReleaseKind(os.environ.get("BOMBAY_RELEASE_KIND", "configuration-successor"))
+        kind = ReleaseKind(os.environ.get(
+            "BOMBAY_RELEASE_KIND", "response-final-and-topic-revocation-successor"))
         candidates = CONFIGURATION_CANDIDATES
         immutable = {"zenoh-link-commons", "validated_struct", "validated_struct_macros"}
         if kind in {ReleaseKind.TLS_SECURITY_SUCCESSOR, ReleaseKind.TLS_LISTENER_SUCCESSOR}:
@@ -97,6 +98,12 @@ class ConfigurationCohortEvidence(unittest.TestCase):
         if kind is ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR:
             self.assertEqual({name: archive["version"] for name, archive in ledger.items()}, {
                 "bombay-zenoh": "1.12.0",
+            })
+        if kind is ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR:
+            self.assertEqual({name: archive["version"] for name, archive in ledger.items()}, {
+                "bombay-zenoh-config": "1.10.6", "bombay-zenoh-plugin-trait": "1.10.6",
+                "bombay-zenoh-link-tls": "1.11.1", "bombay-zenoh-link": "1.11.1",
+                "bombay-zenoh-transport": "1.10.11", "bombay-zenoh": "1.13.0",
             })
         contents, checksums = {}, {}
         for owner in EDGES:
