@@ -13,7 +13,7 @@
 //
 
 #[cfg(feature = "unstable")]
-use zenoh_protocol::core::CongestionControl;
+use zenoh_protocol::{core::CongestionControl, network::NetworkBodyRef};
 use zenoh_protocol::{
     core::{Priority, PriorityRange, Reliability},
     network::{NetworkMessageExt, NetworkMessageMut, NetworkMessageRef},
@@ -22,7 +22,9 @@ use zenoh_protocol::{
 use zenoh_result::ZResult;
 
 use super::transport::TransportUnicastUniversal;
-use crate::unicast::transport_unicast_inner::TransportUnicastTrait;
+use crate::{
+    common::pipeline::is_droppable, unicast::transport_unicast_inner::TransportUnicastTrait,
+};
 
 impl TransportUnicastUniversal {
     /// Returns the index of the best matching [`Reliability`]-[`PriorityRange`] pair.
@@ -76,7 +78,7 @@ impl TransportUnicastUniversal {
         pushed: bool,
         #[cfg(feature = "stats")] stats: zenoh_stats::LinkStats,
     ) {
-        if !pushed && !msg.is_droppable() {
+        if !pushed && !is_droppable(msg) {
             tracing::error!(
                 "Unable to push non droppable network message to {}. Closing transport!",
                 self.config.zid
@@ -166,17 +168,35 @@ impl TransportUnicastUniversal {
         #[cfg(feature = "unstable")]
         if msg.congestion_control() == CongestionControl::BlockFirst {
             let priority = msg.priority();
-            if transport_link.block_first_waiters[priority as usize]
-                .wait_timeout(self.manager.config.wait_before_drop)
-                .is_err()
-            {
-                #[cfg(feature = "stats")]
-                stats.tx_observe_congestion(msg);
+            let block_first_waiter = transport_link.block_first_waiters[priority as usize].clone();
+            let block_first_notifier =
+                transport_link.block_first_notifiers[priority as usize].clone();
+            // Drop the guard before waiting, as a ResponseFinal could wait for fairly long time.
+            drop(transport_links);
+
+            // ResponseFinal cannot be dropped, but it still has to wait for its turn:
+            // the message being sent could be a reply to the query it finalizes.
+            let is_final = matches!(msg.body, NetworkBodyRef::ResponseFinal(_));
+            let max_wait = if is_final {
+                self.manager.config.wait_before_close
+            } else {
+                self.manager.config.wait_before_drop
+            };
+            if block_first_waiter.wait_timeout(max_wait).is_err() {
+                if is_final {
+                    self.handle_push_result(
+                        msg,
+                        false,
+                        #[cfg(feature = "stats")]
+                        stats,
+                    );
+                } else {
+                    #[cfg(feature = "stats")]
+                    stats.tx_observe_congestion(msg);
+                }
                 return Ok(false);
             };
             let transport = self.clone();
-            let block_first_notifier =
-                transport_link.block_first_notifiers[priority as usize].clone();
             let msg = NetworkMessageExt::to_owned(&msg);
             zenoh_runtime::ZRuntime::Net.spawn_blocking(move || {
                 let msg = msg.as_ref();
