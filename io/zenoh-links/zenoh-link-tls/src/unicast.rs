@@ -186,7 +186,11 @@ impl LinkUnicastTrait for LinkUnicastTls {
         let mut writer = zasynclock!(self.writer);
         writer.write_all(buffer).await.map_err(|e| {
             tracing::trace!("Write error on TLS link {}: {}", self, e);
-            zerror!(e => "TLS link write_all failed").into()
+            zerror!(e => "TLS link write_all failed")
+        })?;
+        writer.flush().await.map_err(|e| {
+            tracing::trace!("Flush error on TLS link {}: {}", self, e);
+            zerror!(e => "TLS link flush failed").into()
         })
     }
 
