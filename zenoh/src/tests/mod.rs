@@ -17,6 +17,8 @@ mod interceptor_cache;
 #[cfg(feature = "transport_tcp")]
 mod link_weights;
 
+#[cfg(all(feature = "transport_tls", feature = "unstable"))]
+mod peer_revocation;
 mod query_reply;
 #[cfg(all(feature = "transport_tls", feature = "unstable"))]
 mod response_final;

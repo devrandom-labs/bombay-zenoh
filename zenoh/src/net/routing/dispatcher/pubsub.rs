@@ -304,10 +304,18 @@ pub fn route_data(
             }
         };
 
+        let egress_filter = |dir: &Direction| {
+            #[cfg(feature = "unstable")]
+            if tables.data.is_push_revoked(&dir.dst_face.zid, &expr) {
+                return false;
+            }
+            inter_region_filter(dir) && tables.egress_filter(src_face, &dir.dst_face)
+        };
+
         if route.len() == 1 {
             let dir = route.iter().next().unwrap();
 
-            if inter_region_filter(dir) && rtables.egress_filter(src_face, &dir.dst_face) {
+            if egress_filter(dir) {
                 // Get the runtime to handle ext_ts_stack
                 #[cfg(feature = "unstable")]
                 let weak_runtime = rtables.data.runtime.clone();
@@ -338,9 +346,7 @@ pub fn route_data(
         } else {
             let dirs = route
                 .iter()
-                .filter(|dir| {
-                    inter_region_filter(dir) && rtables.egress_filter(src_face, &dir.dst_face)
-                })
+                .filter(|dir| egress_filter(dir))
                 .collect::<Vec<&Direction>>();
 
             // Get the runtime to handle ext_ts_stack

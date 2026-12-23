@@ -55,6 +55,8 @@ use zenoh_core::polyfill::*;
 #[cfg(all(feature = "unstable", feature = "shared-memory"))]
 use zenoh_core::{Resolvable, Wait};
 use zenoh_keyexpr::OwnedNonWildKeyExpr;
+#[cfg(feature = "unstable")]
+use zenoh_keyexpr::{keyexpr, OwnedKeyExpr};
 use zenoh_link::EndPoint;
 use zenoh_plugin_trait::{PluginStartArgs, StructVersion};
 use zenoh_protocol::{
@@ -992,6 +994,29 @@ impl Runtime {
 
     pub(crate) fn router(&self) -> Arc<Gateway> {
         self.state.router()
+    }
+
+    /// Adds the namespace that sessions of this runtime prepend to their key expressions.
+    #[cfg(feature = "unstable")]
+    fn with_namespace(&self, key_expr: &keyexpr) -> OwnedKeyExpr {
+        match &self.state.namespace {
+            Some(namespace) => namespace / key_expr,
+            None => key_expr.to_owned(),
+        }
+    }
+
+    #[cfg(feature = "unstable")]
+    pub(crate) fn revoke_peer_key_expr(&self, peer: ZenohId, key_expr: &keyexpr) -> bool {
+        zwrite!(self.router().tables.tables)
+            .data
+            .revoke_peer_key_expr(peer.into(), self.with_namespace(key_expr))
+    }
+
+    #[cfg(feature = "unstable")]
+    pub(crate) fn clear_peer_key_expr_revocation(&self, peer: ZenohId, key_expr: &keyexpr) -> bool {
+        zwrite!(self.router().tables.tables)
+            .data
+            .clear_peer_key_expr_revocation(peer.into(), &self.with_namespace(key_expr))
     }
 
     pub fn config(&self) -> &Notifier<ExpandedConfig> {
