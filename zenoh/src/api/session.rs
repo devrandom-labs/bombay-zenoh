@@ -2910,8 +2910,8 @@ impl Session {
             .0
             .task_controller
             .spawn_with_rt(zenoh_runtime::ZRuntime::Net, {
-                // Keep the complete native captures together; capacity retires last.
-                let timeout_owners = (self.downgrade(), token, query_owners.2.clone());
+                // Hold no capacity here: a cancelled task can wait for Net long after its query ended.
+                let timeout_owners = (self.downgrade(), token);
                 async move {
                     tokio::select! {
                         _ = tokio::time::sleep(timeout) => {
@@ -4860,7 +4860,7 @@ mod query_retirement {
         assert_eq!(completion_originals.as_slice(), b"ACB");
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn retained_query_capacity_waits_for_native_timeout_destruction() {
+    async fn ended_query_returns_its_capacity_before_net_can_poll() {
         let mut config = Config::default();
         config.scouting.multicast.set_enabled(Some(false)).unwrap();
         config.scouting.gossip.set_enabled(Some(false)).unwrap();
@@ -4896,6 +4896,7 @@ mod query_retirement {
             let mut inventories = Vec::new();
             let mut permits = Vec::new();
             let mut live_query = None;
+            let mut ending_query = None;
             let mut retired_final = None;
             for marker in *b"BAC" {
                 let received = net_replies.clone();
@@ -4936,9 +4937,7 @@ mod query_retirement {
                                     ext_qos: query.inner.qos.into(),
                                     ext_tstamp: None,
                                 });
-                                let reply = query.reply(key_expr, vec![marker]).wait();
-                                replies.push((marker, reply));
-                                drop(query);
+                                ending_query = Some(query);
                             }
                         }
                     }
@@ -4950,6 +4949,12 @@ mod query_retirement {
                     net_capacity.available_permits(),
                     Arc::strong_count(&net_session.0),
                 ));
+            }
+            // End A only now, so C met two registered queries. Net stays blocked.
+            if let Some(query) = ending_query {
+                let reply = query.reply(key_expr, vec![b'A']).wait();
+                replies.push((b'A', reply));
+                drop(query);
             }
             if let Some(final_reply) = &mut retired_final {
                 net_session.downgrade().send_response_final(final_reply);
@@ -4985,16 +4990,6 @@ mod query_retirement {
             )
         });
         let native_schedule_receipt = native_schedule.await;
-        // Wait for actual captured owners to retire, independently of map removal.
-        let capacity_retirement = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if capacity.available_permits() == 2 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
         let fresh_replies = replies.clone();
         let fresh_completions = completions.clone();
         let fresh_receipt = session
@@ -5085,19 +5080,22 @@ mod query_retirement {
         );
         assert_eq!(retired_final.as_ref().map(|reply| reply.rid), a_id);
         assert_eq!(replay_ids.as_slice(), &[b_id.unwrap()]);
-        assert_eq!(replay_capacity, 0);
+        assert_eq!(
+            replay_capacity, 1,
+            "A returns its slot once; its replayed FINAL returns no other"
+        );
         assert_eq!(
             inventories,
             vec![
                 (b'B', 1, 1, baseline + 2),
-                (b'A', 1, 0, baseline + 3),
-                (b'C', 1, 0, baseline + 3)
+                (b'A', 2, 0, baseline + 4),
+                (b'C', 2, 0, baseline + 4)
             ]
         );
         assert_eq!(
             final_inventory,
-            (0, 0, baseline + 2),
-            "native captures retain capacity after FINAL removes every map entry"
+            (0, 2, baseline + 2),
+            "both slots are free while Net has not polled either timeout task"
         );
         assert!(
             permits.iter().all(|permit| permit
@@ -5105,7 +5103,6 @@ mod query_retirement {
                 .is_some_and(|permit| permit.strong_count() == 0)),
             "both original shared permits retire before capacity reuse"
         );
-        assert!(capacity_retirement.is_ok());
         assert!(fresh_receipt.is_ok());
         assert!(fresh_id.is_some());
         assert_ne!(fresh_id, b_id);

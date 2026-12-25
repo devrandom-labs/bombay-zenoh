@@ -596,8 +596,9 @@ validated_struct::validator! {
 
         /// The default timeout to apply to queries in milliseconds.
         queries_default_timeout: Option<u64>,
-        /// Maximum ordinary QueryState registrations retained by map state, timeout captures,
-        /// or active native reply callbacks.
+        /// Maximum ordinary QueryState registrations retained by map state or active native
+        /// reply callbacks, until those callbacks are dropped. A cancelled timeout task of
+        /// an ended query is not counted.
         /// A nonzero value cannot exceed Tokio's Semaphore::MAX_PERMITS. Omission
         /// preserves unbounded compatibility; this limit is fixed when a Session opens.
         /// Separate liveliness queries are outside this limit.
