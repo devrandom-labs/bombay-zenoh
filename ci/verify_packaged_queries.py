@@ -49,6 +49,7 @@ class QuerySourceProfile(enum.Enum):
     SESSION_STARTUP_COHORT = "session-startup-cohort"
     ENDPOINT_REPROBE_COHORT = "endpoint-reprobe-cohort"
     RESPONSE_FINAL_AND_TOPIC_REVOCATION_COHORT = "response-final-and-topic-revocation-cohort"
+    QUERY_SLOT_AND_ROUTER_CLOSE_COHORT = "query-slot-and-router-close-cohort"
 
 
 def query_release_kind(source_profile, selected_kind):
@@ -60,7 +61,8 @@ def query_release_kind(source_profile, selected_kind):
                                      ReleaseKind.TLS_LISTENER_SUCCESSOR, ReleaseKind.TLS_CREDENTIAL_SUCCESSOR,
                                      ReleaseKind.MATCHING_SUCCESSOR, ReleaseKind.SESSION_STARTUP_SUCCESSOR,
                                      ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,
-                                     ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR),
+                                     ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,
+                                     ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR),
         QuerySourceProfile.CONFIGURATION_COHORT: (ReleaseKind.CONFIGURATION_SUCCESSOR,),
         QuerySourceProfile.TLS_SECURITY_COHORT: (ReleaseKind.TLS_SECURITY_SUCCESSOR,),
         QuerySourceProfile.TLS_INGRESS_COHORT: (ReleaseKind.TLS_INGRESS_SUCCESSOR,),
@@ -74,6 +76,7 @@ def query_release_kind(source_profile, selected_kind):
         QuerySourceProfile.ENDPOINT_REPROBE_COHORT: (ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,),
         QuerySourceProfile.RESPONSE_FINAL_AND_TOPIC_REVOCATION_COHORT: (
             ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,),
+        QuerySourceProfile.QUERY_SLOT_AND_ROUTER_CLOSE_COHORT: (ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR,),
     }
     kind = allowed[source_profile][-1] if selected_kind is None else selected_kind
     assert kind in allowed[source_profile], "query source profile and release kind conflict"
@@ -186,7 +189,8 @@ def main():
             execution_custody["Cargo.lock"] = (source / "Cargo.lock").read_bytes()
         default_tests = QUERY_TESTS
         if release_kind in {ReleaseKind.SESSION_STARTUP_SUCCESSOR, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,
-                            ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR}:
+                            ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,
+                            ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR}:
             default_tests += (
                 "api::builders::session::startup::cancel_joins_bound_listener_and_retry_workers",
                 "api::builders::session::startup::dropping_pending_opening_releases_the_listener",
@@ -206,6 +210,10 @@ def main():
                 "api::session::close_observers::two_callback_destructors_can_close_their_own_session",
                 "net::runtime::orchestrator::tests::first_discovered_peer_completes_while_another_interface_is_busy",
                 "net::runtime::orchestrator::tests::cancelled_discovery_skips_remaining_advertised_addresses",
+            )
+        if release_kind is ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR:
+            default_tests += (
+                "net::routing::hat::router::retirement::link_closed_after_runtime_close_leaves_the_released_tables_alone",
             )
         for profile_prefix, features, feature_arguments, query_tests in (
             ("", ("default", "transport_tls"), [], default_tests),
@@ -251,7 +259,8 @@ def main():
             corpus = Path(os.environ["BOMBAY_YAML_SOURCE_CORPUS"])
             corpus_hash = hashlib.sha256(corpus.read_bytes()).hexdigest()
             queue_tests = ()
-            if release_kind is ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR:
+            if release_kind in {ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,
+                                ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR}:
                 queue_tests = ("tests::queue_size_is_bounded_between_1_and_64_batches",)
             for enabled, feature_arguments, configuration_tests in (
                 ([], [], (

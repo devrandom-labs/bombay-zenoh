@@ -71,6 +71,7 @@ class ReleaseKind(enum.Enum):
     SESSION_STARTUP_SUCCESSOR = "session-startup-successor"
     ENDPOINT_REPROBE_SUCCESSOR = "endpoint-reprobe-successor"
     RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR = "response-final-and-topic-revocation-successor"
+    QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR = "query-slot-and-router-close-successor"
 
 
 RECEIVE_BUDGET_RELEASES = {
@@ -80,6 +81,7 @@ RECEIVE_BUDGET_RELEASES = {
     ReleaseKind.MATCHING_SUCCESSOR, ReleaseKind.SESSION_STARTUP_SUCCESSOR,
     ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,
     ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,
+    ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR,
 }
 CONFIGURATION_RELEASES = {ReleaseKind.CONFIGURATION_SUCCESSOR} | RECEIVE_BUDGET_RELEASES
 TLS_INGRESS_RELEASES = {ReleaseKind.TLS_INGRESS_SUCCESSOR} | RECEIVE_BUDGET_RELEASES
@@ -139,6 +141,8 @@ def identity(owner):
 
 
 def published_dependencies(release_kind):
+    if release_kind is ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR:
+        return published_dependencies(ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR)
     if release_kind is ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR:
         previous = published_dependencies(ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR)
         return {owner: previous[owner] for owner in published_owners(release_kind)}
@@ -179,6 +183,8 @@ def published_dependencies(release_kind):
 
 
 def published_revision(owner, release_kind):
+    if release_kind is ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR:
+        return published_revision(owner, ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR)
     if release_kind is ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR:
         return published_revision(owner, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR)
     if release_kind is ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR:
@@ -224,6 +230,12 @@ def published_owners(release_kind):
 
 
 def version(owner, release_kind=ReleaseKind.INITIAL_COHORT):
+    if release_kind is ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR:
+        return {
+            "zenoh-config": "1.10.7", "zenoh-plugin-trait": "1.10.7",
+            "zenoh-link-tls": "1.11.2", "zenoh-link": "1.11.2",
+            "zenoh-transport": "1.10.12", "zenoh": "1.13.1",
+        }.get(owner) or version(owner, ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR)
     if release_kind is ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR:
         return {
             "zenoh-config": "1.10.6", "zenoh-plugin-trait": "1.10.6",

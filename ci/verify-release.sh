@@ -4,7 +4,7 @@ set -euo pipefail
 PYTHONDONTWRITEBYTECODE=1 python3 ci/release_cohort_tests.py
 
 # This entrypoint must run through the repository's pinned Nix development shell.
-release_kind="${RELEASE_KIND:-response-final-and-topic-revocation-successor}"
+release_kind="${RELEASE_KIND:-query-slot-and-router-close-successor}"
 release_packages=(
   bombay-validated-struct-macros bombay-validated-struct
   bombay-zenoh-link-commons bombay-zenoh-config bombay-zenoh-link-tls
@@ -56,7 +56,8 @@ for profile in debug release; do
   printf '%s\n' "$router_close_output"
   [[ "$router_close_output" == *'test net::routing::hat::router::retirement::link_closed_after_runtime_close_leaves_the_released_tables_alone ... ok'* ]]
   [[ "$router_close_output" == *'test result: ok. 1 passed; 0 failed; 0 ignored;'* ]]
-  if [[ "$release_kind" == response-final-and-topic-revocation-successor ]]; then
+  if [[ "$release_kind" == response-final-and-topic-revocation-successor ||
+        "$release_kind" == query-slot-and-router-close-successor ]]; then
     response_final_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls,unstable \
       tests::response_final:: -- --test-threads=1)
@@ -74,7 +75,8 @@ for profile in debug release; do
     [[ "$revocation_output" == *'test result: ok. 3 passed; 0 failed; 0 ignored;'* ]]
   fi
   if [[ "$release_kind" == endpoint-reprobe-successor ||
-        "$release_kind" == response-final-and-topic-revocation-successor ]]; then
+        "$release_kind" == response-final-and-topic-revocation-successor ||
+        "$release_kind" == query-slot-and-router-close-successor ]]; then
     reprobe_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls,unstable \
       net::runtime::orchestrator::tests::client_reprobes_higher_priority_endpoint_and_updates_endpoints_preserving_zid -- --exact)
@@ -83,7 +85,8 @@ for profile in debug release; do
     [[ "$reprobe_output" == *'test result: ok. 1 passed; 0 failed; 0 ignored;'* ]]
   fi
   if [[ "$release_kind" == session-startup-successor || "$release_kind" == endpoint-reprobe-successor ||
-        "$release_kind" == response-final-and-topic-revocation-successor ]]; then
+        "$release_kind" == response-final-and-topic-revocation-successor ||
+        "$release_kind" == query-slot-and-router-close-successor ]]; then
     startup_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls api::builders::session::startup::)
     printf '%s\n' "$startup_output"
@@ -91,7 +94,8 @@ for profile in debug release; do
   fi
   if [[ "$release_kind" == matching-successor || "$release_kind" == session-startup-successor ||
         "$release_kind" == endpoint-reprobe-successor ||
-        "$release_kind" == response-final-and-topic-revocation-successor ]]; then
+        "$release_kind" == response-final-and-topic-revocation-successor ||
+        "$release_kind" == query-slot-and-router-close-successor ]]; then
     matching_status=0
     matching_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls \
@@ -106,7 +110,8 @@ for profile in debug release; do
         "$release_kind" == tls-transmit-successor || "$release_kind" == tls-listener-successor ||
         "$release_kind" == tls-credential-successor || "$release_kind" == matching-successor ||
         "$release_kind" == session-startup-successor || "$release_kind" == endpoint-reprobe-successor ||
-        "$release_kind" == response-final-and-topic-revocation-successor ]]; then
+        "$release_kind" == response-final-and-topic-revocation-successor ||
+        "$release_kind" == query-slot-and-router-close-successor ]]; then
     receive_budget_status=0
     receive_budget_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls,unstable \
@@ -121,7 +126,8 @@ for profile in debug release; do
         "$release_kind" == tls-listener-successor || "$release_kind" == tls-credential-successor ||
         "$release_kind" == matching-successor || "$release_kind" == session-startup-successor ||
         "$release_kind" == endpoint-reprobe-successor ||
-        "$release_kind" == response-final-and-topic-revocation-successor ]]; then
+        "$release_kind" == response-final-and-topic-revocation-successor ||
+        "$release_kind" == query-slot-and-router-close-successor ]]; then
     tls_connections_status=0
     tls_connections_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls,unstable \
@@ -204,6 +210,10 @@ case "$release_kind" in
     successor_packages=(bombay-zenoh-config bombay-zenoh-link-tls
       bombay-zenoh-plugin-trait bombay-zenoh-link bombay-zenoh-transport bombay-zenoh)
     source_profile=response-final-and-topic-revocation-cohort ;;
+  query-slot-and-router-close-successor)
+    successor_packages=(bombay-zenoh-config bombay-zenoh-link-tls
+      bombay-zenoh-plugin-trait bombay-zenoh-link bombay-zenoh-transport bombay-zenoh)
+    source_profile=query-slot-and-router-close-cohort ;;
   matching-successor)
     successor_packages=(bombay-zenoh)
     source_profile=matching-cohort ;;

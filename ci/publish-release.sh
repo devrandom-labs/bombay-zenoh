@@ -37,7 +37,7 @@ case "${RELEASE_KIND:?}" in
   tls-ingress-successor|session-startup-successor)
     release_packages=(bombay-zenoh-link-tls bombay-zenoh-link bombay-zenoh-transport bombay-zenoh) ;;
   receive-budget-successor|tls-lifetime-successor|tls-credential-successor|\
-  response-final-and-topic-revocation-successor)
+  response-final-and-topic-revocation-successor|query-slot-and-router-close-successor)
     release_packages=(bombay-zenoh-config bombay-zenoh-link-tls
       bombay-zenoh-plugin-trait bombay-zenoh-link bombay-zenoh-transport bombay-zenoh) ;;
   tls-transmit-successor) release_packages=(bombay-zenoh-transport bombay-zenoh) ;;

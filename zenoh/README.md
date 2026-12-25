@@ -23,7 +23,7 @@ Published SDK `1.12.0` adds unstable `Session::reprobe_preferred_endpoints`
 and `Session::update_connect_endpoints` for client endpoint fail-back and
 retargeting without changing `ZenohId`. Dependency versions stay unchanged.
 
-Candidate SDK `1.13.0` never discards `ResponseFinal` under congestion: it waits
+Published SDK `1.13.0` never discards `ResponseFinal` under congestion: it waits
 up to `wait_before_close`, like any blocking message. Queries, replies and
 publications keep their configured congestion control. The maximum
 `transport/link/tx/queue/size` per priority rises from 16 to 64 batches; the
@@ -32,6 +32,12 @@ defaults are unchanged. Unstable `Session::revoke_peer_key_expr` and
 directly connected peer without closing its transport. The release pairs the SDK
 with Config and plugin trait `1.10.6`, TLS link and link `1.11.1`, and transport
 `1.10.11`.
+
+Candidate SDK `1.13.1` returns the `queries_max_retained` capacity of an ended
+query without waiting for its timeout task, and a link that closes during or after
+`Session` shutdown no longer panics in the released routing tables. The public API
+is unchanged. The release pairs the SDK with Config and plugin trait `1.10.7`, TLS
+link and link `1.11.2`, and transport `1.10.12`.
 
 The existing `internal`, `internal_config`, `unstable` and `test` flags are
 retained maintainer interfaces. Cargo consumers can enable them, but they are
@@ -118,7 +124,7 @@ Separate liveliness queries are outside this count and remain unbounded.
 Omission preserves unbounded compatibility; it provides no bounded-deployment
 proof. The limit is fixed at Session creation, checked against Tokio's maximum
 before allocation, and admission refuses immediately when capacity is unavailable.
-SDK versions after `1.13.0` do not count timeout captures: an ended query returns its
+SDK `1.13.1` and later do not count timeout captures: an ended query returns its
 capacity once it left map state and its callbacks have returned and been dropped. Its
 cancelled timeout task can wait for the Net runtime outside this count.
 This is a retained-query count, not a byte, executor-allocation, router-global or
