@@ -690,10 +690,7 @@ mod retirement {
             .set(vec![format!("tls/localhost:{port}").parse().unwrap()])
             .unwrap();
         let neighbour = crate::open(dialing).start().await.unwrap();
-        let _subscriber = neighbour
-            .declare_subscriber("close/race")
-            .await
-            .unwrap();
+        let _subscriber = neighbour.declare_subscriber("close/race").await.unwrap();
         let tables = runtime.router().tables.clone();
         tokio::time::timeout(DEADLINE, async {
             while router_subscriptions(&tables) == 0 {

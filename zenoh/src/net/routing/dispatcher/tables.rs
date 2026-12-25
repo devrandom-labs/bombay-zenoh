@@ -134,6 +134,7 @@ pub(crate) struct TablesData {
     pub(crate) interests_timeout: Duration,
 
     pub(crate) root_res: Arc<Resource>,
+    closed: bool,
 
     pub(crate) face_counter: FaceId,
 
@@ -208,6 +209,7 @@ impl TablesData {
             queries_default_timeout,
             interests_timeout,
             root_res: Resource::root(),
+            closed: false,
             interceptors: interceptor_factories(config)?,
             next_interceptor_version: AtomicUsize::new(0),
             hats: hat,
@@ -227,6 +229,13 @@ impl TablesData {
     pub(crate) fn close(&mut self) {
         self.root_res.close();
         self.faces.clear();
+        self.closed = true;
+    }
+
+    /// Whether [`TablesData::close`] has released the resources. Hat sets such as
+    /// `router_subs` still name those resources, but they no longer carry a context.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
     }
 
     #[doc(hidden)]
