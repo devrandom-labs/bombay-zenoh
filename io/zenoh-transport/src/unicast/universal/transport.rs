@@ -66,12 +66,18 @@ impl ClosableCallback {
     pub(crate) fn get(&self) -> Option<&Arc<dyn TransportPeerEventHandler>> {
         self.callback
             .get()
-            .filter(|_| !self.closed.load(Ordering::Relaxed))
+            .filter(|_| !self.closed.load(Ordering::Acquire))
     }
 
+    /// Hands out the callback to the first caller only. `delete` runs once from
+    /// `TransportManager::close` and once more from a `del_link` of the last link
+    /// that was already in flight; only one of them may notify `closed`.
     pub(crate) fn close(&self) -> Option<&Arc<dyn TransportPeerEventHandler>> {
-        self.closed.store(true, Ordering::Relaxed);
-        self.callback.get()
+        if self.closed.swap(true, Ordering::AcqRel) {
+            None
+        } else {
+            self.callback.get()
+        }
     }
 }
 
@@ -601,5 +607,23 @@ impl Deref for TransportLinkMarker {
             TransportLinkMarker::Link(l) => l,
             TransportLinkMarker::AssociatedLink(l) => l,
         }
+    }
+}
+
+#[cfg(test)]
+mod closable_callback {
+    use std::sync::Arc;
+
+    use super::ClosableCallback;
+    use crate::DummyTransportPeerEventHandler;
+
+    #[test]
+    fn only_the_first_close_hands_out_the_callback() {
+        let callback = ClosableCallback::new();
+        callback.set(Arc::new(DummyTransportPeerEventHandler));
+
+        assert!(callback.close().is_some());
+        assert!(callback.close().is_none());
+        assert!(callback.get().is_none());
     }
 }

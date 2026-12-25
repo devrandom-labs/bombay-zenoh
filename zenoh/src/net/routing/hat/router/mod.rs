@@ -690,31 +690,35 @@ mod retirement {
             .set(vec![format!("tls/localhost:{port}").parse().unwrap()])
             .unwrap();
         let neighbour = crate::open(dialing).start().await.unwrap();
-        let _subscriber = neighbour.declare_subscriber("close/race").await.unwrap();
+        // The router's own subscription outlives the neighbour's link in `router_subs`.
+        let _own = router.declare_subscriber("close/own").await.unwrap();
+        let _remote = neighbour.declare_subscriber("close/race").await.unwrap();
         let tables = runtime.router().tables.clone();
         tokio::time::timeout(DEADLINE, async {
-            while router_subscriptions(&tables) == 0 {
+            while router_subscriptions(&tables) < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
-
-        // Force the order of the race: `Runtime::close` releases the tables first,
-        // then the link to the neighbour reports its close.
         let neighbour_zid = neighbour.zid().into();
-        let link = {
-            let mut state = tables.tables.write().unwrap();
-            let face = state
-                .data
-                .faces
-                .values()
-                .find(|face| face.zid == neighbour_zid)
-                .unwrap()
-                .clone();
-            state.data.close();
-            face
-        };
+        let link = tables
+            .tables
+            .read()
+            .unwrap()
+            .data
+            .faces
+            .values()
+            .find(|face| face.zid == neighbour_zid)
+            .unwrap()
+            .clone();
+
+        tokio::time::timeout(DEADLINE, async { router.close().await })
+            .await
+            .unwrap()
+            .unwrap();
+        // The race: a `del_link` of the neighbour's last link was in flight across
+        // `Runtime::close`, and its `delete` reports the close of the link once more.
         Face {
             tables: tables.clone(),
             state: link,
@@ -723,10 +727,6 @@ mod retirement {
 
         assert!(!tables.tables.is_poisoned());
         assert!(!tables.ctrl_lock.is_poisoned());
-        tokio::time::timeout(DEADLINE, async { router.close().await })
-            .await
-            .unwrap()
-            .unwrap();
         tokio::time::timeout(DEADLINE, async { neighbour.close().await })
             .await
             .unwrap()
