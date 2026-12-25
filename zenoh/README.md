@@ -119,7 +119,7 @@ Omission preserves unbounded compatibility; it provides no bounded-deployment
 proof. The limit is fixed at Session creation, checked against Tokio's maximum
 before allocation, and admission refuses immediately when capacity is unavailable.
 SDK versions after `1.13.0` do not count timeout captures: an ended query returns its
-capacity once it left map state and its callbacks returned. Its cancelled timeout task
-can wait for the Net runtime outside this count.
+capacity once it left map state and its callbacks have returned and been dropped. Its
+cancelled timeout task can wait for the Net runtime outside this count.
 This is a retained-query count, not a byte, executor-allocation, router-global or
 whole-memory bound. This count does not establish the broader remote-service resource requirements.
