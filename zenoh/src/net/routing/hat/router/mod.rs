@@ -647,7 +647,91 @@ mod retirement {
     use zenoh_config::WhatAmI;
 
     use super::Hat;
-    use crate::api::session::tls_configuration;
+    use crate::{
+        api::session::tls_configuration,
+        net::{
+            primitives::Primitives,
+            routing::dispatcher::{face::Face, tables::TablesLock},
+        },
+    };
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    fn router_subscriptions(tables: &TablesLock) -> usize {
+        let mut state = tables.tables.write().unwrap();
+        let subscriptions = state
+            .hats
+            .iter_mut()
+            .find_map(|(_, hat)| hat.as_any_mut().downcast_mut::<Hat>())
+            .unwrap()
+            .router_subs
+            .len();
+        subscriptions
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn link_closed_after_runtime_close_leaves_the_released_tables_alone() {
+        let mut listening = tls_configuration();
+        listening.set_mode(Some(WhatAmI::Router)).unwrap();
+        listening
+            .listen
+            .endpoints
+            .set(vec!["tls/localhost:0".parse().unwrap()])
+            .unwrap();
+        let router = crate::open(listening).start().await.unwrap();
+        let runtime = router.runtime().static_runtime().unwrap().clone();
+        let address = runtime.get_locators()[0].address().to_string();
+        let (_, port) = address.rsplit_once(':').unwrap();
+        let mut dialing = tls_configuration();
+        dialing.set_mode(Some(WhatAmI::Router)).unwrap();
+        dialing
+            .connect
+            .endpoints
+            .set(vec![format!("tls/localhost:{port}").parse().unwrap()])
+            .unwrap();
+        let neighbour = crate::open(dialing).start().await.unwrap();
+        // The router's own subscription outlives the neighbour's link in `router_subs`.
+        let _own = router.declare_subscriber("close/own").await.unwrap();
+        let _remote = neighbour.declare_subscriber("close/race").await.unwrap();
+        let tables = runtime.router().tables.clone();
+        tokio::time::timeout(DEADLINE, async {
+            while router_subscriptions(&tables) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let neighbour_zid = neighbour.zid().into();
+        let link = tables
+            .tables
+            .read()
+            .unwrap()
+            .data
+            .faces
+            .values()
+            .find(|face| face.zid == neighbour_zid)
+            .unwrap()
+            .clone();
+
+        tokio::time::timeout(DEADLINE, async { router.close().await })
+            .await
+            .unwrap()
+            .unwrap();
+        // The race: a `del_link` of the neighbour's last link was in flight across
+        // `Runtime::close`, and its `delete` reports the close of the link once more.
+        Face {
+            tables: tables.clone(),
+            state: link,
+        }
+        .send_close();
+
+        assert!(!tables.tables.is_poisoned());
+        assert!(!tables.ctrl_lock.is_poisoned());
+        tokio::time::timeout(DEADLINE, async { neighbour.close().await })
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn queued_recomputation_does_not_retain_closed_router_tables() {
