@@ -16,7 +16,7 @@ QUERY_TESTS = (
     "api::session::query_retirement::completed_queries_release_their_timeout_session_owners",
     "api::session::query_retirement::retired_queriers_release_timeouts_while_native_queries_are_retained",
     "api::session::query_retirement::completed_queries_retain_timeout_owners_before_net_can_poll",
-    "api::session::query_retirement::retained_query_capacity_waits_for_native_timeout_destruction",
+    "api::session::query_retirement::ended_query_returns_its_capacity_before_net_can_poll",
     "api::session::query_retirement::rejected_query_keeps_capacity_through_callback_destruction",
     "api::session::query_retirement::aborted_timeout_keeps_the_live_query_capacity_reserved",
     "api::session::query_retirement::timeout_callback_unwind_destroys_originals_before_capacity_reuse",

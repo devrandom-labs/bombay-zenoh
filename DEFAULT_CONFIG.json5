@@ -230,9 +230,9 @@
   /// The default timeout to apply to queries in milliseconds.
   queries_default_timeout: 10000,
 
-  /// Optional nonzero bound on ordinary QueryState registrations retained by map state,
-  /// native timeout captures, or active native reply callbacks. FINAL/cancellation
-  /// signalling does not return capacity before those owners are destroyed.
+  /// Optional nonzero bound on ordinary QueryState registrations retained by map state
+  /// or active native reply callbacks. An ended query returns its capacity when both are
+  /// gone; its cancelled timeout task is not counted while it waits for the Net runtime.
   /// At most Semaphore::MAX_PERMITS;
   /// fixed at Session creation. Omission preserves unbounded compatibility.
   // queries_max_retained: null,
