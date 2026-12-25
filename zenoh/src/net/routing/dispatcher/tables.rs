@@ -223,6 +223,12 @@ impl TablesData {
         })
     }
 
+    /// Releases every resource and face. `Runtime::close` calls it as its last step.
+    pub(crate) fn close(&mut self) {
+        self.root_res.close();
+        self.faces.clear();
+    }
+
     #[doc(hidden)]
     pub fn _get_root(&self) -> &Arc<Resource> {
         &self.root_res
