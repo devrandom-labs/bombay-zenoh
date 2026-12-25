@@ -1369,9 +1369,7 @@ impl Closee for Arc<RuntimeState> {
         // the task responsible for resource clean up was aborted earlier than expected.
         // This should be resolved by identifying corresponding task, and placing
         // cancellation token manually inside it.
-        let mut tables = self.router.tables.tables.write().unwrap();
-        tables.data.root_res.close();
-        tables.data.faces.clear();
+        self.router.tables.tables.write().unwrap().data.close();
     }
 }
 

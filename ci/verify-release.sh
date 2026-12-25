@@ -50,6 +50,12 @@ for profile in debug release; do
     api::session::query_identifiers::accepted_queries_keep_their_reply_consumer_at_identifier_exhaustion -- --exact
   cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
     --no-default-features --features transport_tls api::session::query_retirement:: -- --nocapture
+  router_close_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
+    --no-default-features --features transport_tls \
+    net::routing::hat::router::retirement::link_closed_after_runtime_close_leaves_the_released_tables_alone -- --exact)
+  printf '%s\n' "$router_close_output"
+  [[ "$router_close_output" == *'test net::routing::hat::router::retirement::link_closed_after_runtime_close_leaves_the_released_tables_alone ... ok'* ]]
+  [[ "$router_close_output" == *'test result: ok. 1 passed; 0 failed; 0 ignored;'* ]]
   if [[ "$release_kind" == response-final-and-topic-revocation-successor ]]; then
     response_final_output=$(cargo test --locked --jobs 2 "${build_arguments[@]}" -p bombay-zenoh --lib \
       --no-default-features --features transport_tls,unstable \

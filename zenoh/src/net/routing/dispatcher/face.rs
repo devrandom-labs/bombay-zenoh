@@ -712,6 +712,16 @@ impl Primitives for Face {
             declares.push((p.clone(), m))
         });
         let mut wtables = zwrite!(self.tables.tables);
+        // A link can report its close after `Runtime::close` released the tables;
+        // nothing of this face is left in them to unregister.
+        if wtables.data.is_closed() {
+            drop(wtables);
+            drop(ctrl_lock);
+            for (p, m) in declares {
+                m.with_mut(|m| p.send_declare(m));
+            }
+            return;
+        }
         let tables = &mut *wtables;
 
         let mut ctx = DispatcherContext {
