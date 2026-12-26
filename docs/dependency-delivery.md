@@ -154,6 +154,17 @@ five audited dependency candidates and the packaged Config queue bounds. The
 source gate exercises query completion under Drop and BlockFirst congestion
 and per-peer key expression revocation in both build profiles.
 
+## Query slot and router close successor
+
+`query-slot-and-router-close-successor` verifies Config and plugin trait `1.10.7`,
+TLS link and link `1.11.2`, transport `1.10.12`, and SDK `1.13.1` in dependency
+order. The Config archive changes only its `queries_max_retained` documentation,
+and every owner that pins Config exactly is repackaged. Link commons `1.10.3` and
+both validated-struct `2.2.0` packages use their verified published archives.
+`query-slot-and-router-close-cohort` tests the extracted SDK with the five audited
+dependency candidates, including query capacity after the final response and a link
+that closes after its runtime.
+
 ## Review, merge and publication
 
 The controlled repository starts `main` at the exact upstream base. Corrections
