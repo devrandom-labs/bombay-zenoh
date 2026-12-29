@@ -22,6 +22,7 @@ use zenoh_config::{
     gateway::{GatewayPresetConf, GatewaySouthConf},
     ExpandedConfig,
 };
+use zenoh_link::{LinkAuthId, VerifiedLinkScope};
 use zenoh_protocol::core::{Bound, Region, WhatAmI, ZenohIdProto};
 use zenoh_result::ZResult;
 use zenoh_transport::{multicast::TransportMulticast, unicast::TransportUnicast, TransportPeer};
@@ -36,21 +37,25 @@ use super::{
     interceptor::InterceptorsChain,
     runtime::Runtime,
 };
-use crate::net::{
-    primitives::{DeMux, DummyPrimitives, EPrimitives, McastMux, Mux},
-    routing::{
-        dispatcher::{
-            face::FaceStateBuilder,
-            region::RegionMap,
-            tables::{self, Tables},
+use crate::{
+    link::LinkFrameAuthorizer,
+    net::{
+        primitives::{DeMux, DummyPrimitives, EPrimitives, McastMux, Mux},
+        routing::{
+            dispatcher::{
+                face::FaceStateBuilder,
+                region::RegionMap,
+                tables::{self, Tables},
+            },
+            hat::{DispatcherContext, HatTrait},
         },
-        hat::{DispatcherContext, HatTrait},
     },
 };
 
 pub struct GatewayBuilder<'c> {
     config: &'c ExpandedConfig,
     hlc: Option<Arc<HLC>>,
+    link_authorizer: Option<Arc<dyn LinkFrameAuthorizer>>,
     #[cfg(feature = "stats")]
     stats: Option<zenoh_stats::StatsRegistry>,
     #[cfg(test)]
@@ -64,6 +69,7 @@ impl<'conf> GatewayBuilder<'conf> {
         Self {
             config,
             hlc: None,
+            link_authorizer: None,
             #[cfg(feature = "stats")]
             stats: None,
             #[cfg(test)]
@@ -75,6 +81,14 @@ impl<'conf> GatewayBuilder<'conf> {
 
     pub fn hlc(mut self, hlc: Arc<HLC>) -> Self {
         self.hlc = Some(hlc);
+        self
+    }
+
+    pub fn link_authorizer(
+        mut self,
+        link_authorizer: Option<Arc<dyn LinkFrameAuthorizer>>,
+    ) -> Self {
+        self.link_authorizer = link_authorizer;
         self
     }
 
@@ -179,6 +193,7 @@ impl<'conf> GatewayBuilder<'conf> {
             zid,
             self.hlc,
             self.config,
+            self.link_authorizer,
             regions
                 .iter()
                 .copied()
@@ -275,6 +290,12 @@ impl Gateway {
         let fid = tables.data.new_face_id();
         let zid = transport.get_zid()?;
         let this_zid = tables.data.zid;
+        let is_federated = transport
+            .get_auth_ids()?
+            .link_auth_ids()
+            .iter()
+            .filter_map(LinkAuthId::keri_identity)
+            .any(|identity| identity.link_scope == VerifiedLinkScope::FederatedPointToPoint);
 
         let ingress = Arc::new(ArcSwapOption::new(InterceptorsChain::empty().into()));
         let mux = Arc::new(Mux::new(transport.clone(), InterceptorsChain::empty()));
@@ -296,6 +317,7 @@ impl Gateway {
                     tables.hats.map_ref(|hat| hat.new_face()),
                 )
                 .whatami(whatami)
+                .federated(is_federated)
                 .ingress_interceptors(ingress.clone());
 
                 #[cfg(feature = "stats")]

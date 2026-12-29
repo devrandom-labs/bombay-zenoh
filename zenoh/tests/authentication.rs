@@ -32,6 +32,7 @@ mod test {
     use zenoh_config::{Config, EndPoint, ModeDependentValue};
     use zenoh_core::{zlock, ztimeout};
     use zenoh_test::TestSessions;
+    use zenoh_test_tls::open_tls;
 
     const TIMEOUT: Duration = Duration::from_secs(60);
     const SLEEP: Duration = Duration::from_secs(1);
@@ -55,9 +56,6 @@ mod test {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_authentication_tls() {
         zenoh_util::init_log_from_env_or("error");
-        create_new_files(TESTFILES_PATH.to_path_buf())
-            .await
-            .unwrap();
         test_pub_sub_deny_then_allow_tls(false).await;
         test_pub_sub_allow_then_deny_tls().await;
         test_get_qbl_allow_then_deny_tls().await;
@@ -80,9 +78,6 @@ mod test {
     async fn test_authentication_lowlatency() {
         // Test link AuthIds accessibility for lowlatency transport
         zenoh_util::init_log_from_env_or("error");
-        create_new_files(TESTFILES_PATH.to_path_buf())
-            .await
-            .unwrap();
         test_pub_sub_deny_then_allow_tls(true).await;
     }
 
@@ -280,6 +275,14 @@ client2name:client2passwd";
         Ok(())
     }
 
+    fn tls_sessions() -> TestSessions {
+        TestSessions::configuring(|builder| {
+            #[cfg(feature = "transport_tls")]
+            let builder = builder.with_programmatic_tls(open_tls("B_node"));
+            builder
+        })
+    }
+
     fn get_locators_by_protocol(test_context: &TestSessions, protocol: &str) -> Vec<EndPoint> {
         test_context
             .locators()
@@ -290,7 +293,6 @@ client2name:client2passwd";
     }
 
     async fn get_basic_router_config_tls(lowlatency: bool) -> Config {
-        let cert_path = TESTFILES_PATH.to_string_lossy();
         let mut config = zenoh_config::Config::default();
         config.set_mode(Some(WhatAmI::Router)).unwrap();
         config
@@ -306,32 +308,10 @@ client2name:client2passwd";
                     "link": {
                         "protocols": [
                             "tls"
-                        ],
-                        "tls": {
-                            "enable_mtls": true,
-                            "verify_name_on_connect": false
-                        },
+                        ]
                     },
                 }"#,
             )
-            .unwrap();
-        config
-            .transport
-            .link
-            .tls
-            .set_listen_private_key(Some(format!("{cert_path}/serversidekey.pem")))
-            .unwrap();
-        config
-            .transport
-            .link
-            .tls
-            .set_listen_certificate(Some(format!("{cert_path}/serverside.pem")))
-            .unwrap();
-        config
-            .transport
-            .link
-            .tls
-            .set_root_ca_certificate(Some(format!("{cert_path}/ca.pem")))
             .unwrap();
         config.transport.unicast.set_lowlatency(lowlatency).unwrap();
         config
@@ -491,7 +471,6 @@ client2name:client2passwd";
         test_context: &mut TestSessions,
         lowlatency: bool,
     ) -> (Session, Session) {
-        let cert_path = TESTFILES_PATH.to_string_lossy();
         println!("Opening client sessions");
         let locators = get_locators_by_protocol(test_context, "tls");
         let mut config = test_context.get_connector_config_with_endpoint(locators.clone());
@@ -503,32 +482,10 @@ client2name:client2passwd";
                         "link": {
                         "protocols": [
                             "tls"
-                        ],
-                        "tls": {
-                            "enable_mtls": true,
-                            "verify_name_on_connect": false
-                        }
+                        ]
                     }
                 }"#,
             )
-            .unwrap();
-        config
-            .transport
-            .link
-            .tls
-            .set_connect_private_key(Some(format!("{cert_path}/clientsidekey.pem")))
-            .unwrap();
-        config
-            .transport
-            .link
-            .tls
-            .set_connect_certificate(Some(format!("{cert_path}/clientside.pem")))
-            .unwrap();
-        config
-            .transport
-            .link
-            .tls
-            .set_root_ca_certificate(Some(format!("{cert_path}/ca.pem")))
             .unwrap();
         config.transport.unicast.set_lowlatency(lowlatency).unwrap();
         config
@@ -548,32 +505,10 @@ client2name:client2passwd";
                         "link": {
                         "protocols": [
                             "tls"
-                        ],
-                        "tls": {
-                            "enable_mtls": true,
-                            "verify_name_on_connect": false
-                        }
+                        ]
                     }
                 }"#,
             )
-            .unwrap();
-        config
-            .transport
-            .link
-            .tls
-            .set_connect_private_key(Some(format!("{cert_path}/clientsidekey.pem")))
-            .unwrap();
-        config
-            .transport
-            .link
-            .tls
-            .set_connect_certificate(Some(format!("{cert_path}/clientside.pem")))
-            .unwrap();
-        config
-            .transport
-            .link
-            .tls
-            .set_root_ca_certificate(Some(format!("{cert_path}/ca.pem")))
             .unwrap();
         config.transport.unicast.set_lowlatency(lowlatency).unwrap();
         config
@@ -809,7 +744,7 @@ client2name:client2passwd";
 
     async fn test_pub_sub_deny_then_allow_tls(lowlatency: bool) {
         println!("test_pub_sub_deny_then_allow_tls");
-        let mut test_context = TestSessions::new();
+        let mut test_context = tls_sessions();
 
         let mut config_router = get_basic_router_config_tls(lowlatency).await;
 
@@ -836,9 +771,7 @@ client2name:client2passwd";
                     "subjects": [
                         {
                             "id": "s1",
-                            "cert_common_names": [
-                                "localhost"
-                            ]
+                            "link_protocols": ["tls"]
                         }
                     ],
                     "policies": [
@@ -878,7 +811,7 @@ client2name:client2passwd";
 
     async fn test_pub_sub_allow_then_deny_tls() {
         println!("test_pub_sub_allow_then_deny_tls");
-        let mut test_context = TestSessions::new();
+        let mut test_context = tls_sessions();
         let mut config_router = get_basic_router_config_tls(false).await;
         config_router
             .insert_json5(
@@ -903,9 +836,7 @@ client2name:client2passwd";
                     "subjects": [
                         {
                             "id": "s1",
-                            "cert_common_names": [
-                                "localhost"
-                            ]
+                            "link_protocols": ["tls"]
                         }
                     ],
                     "policies": [
@@ -946,7 +877,7 @@ client2name:client2passwd";
 
     async fn test_get_qbl_deny_then_allow_tls() {
         println!("test_get_qbl_deny_then_allow_tls");
-        let mut test_context = TestSessions::new();
+        let mut test_context = tls_sessions();
 
         let mut config_router = get_basic_router_config_tls(false).await;
         config_router
@@ -973,9 +904,7 @@ client2name:client2passwd";
                     "subjects": [
                         {
                             "id": "s1",
-                            "cert_common_names": [
-                                "localhost"
-                            ]
+                            "link_protocols": ["tls"]
                         }
                     ],
                     "policies": [
@@ -1030,7 +959,7 @@ client2name:client2passwd";
 
     async fn test_get_qbl_allow_then_deny_tls() {
         println!("test_get_qbl_allow_then_deny_tls");
-        let mut test_context = TestSessions::new();
+        let mut test_context = tls_sessions();
 
         let mut config_router = get_basic_router_config_tls(false).await;
         config_router
@@ -1057,9 +986,7 @@ client2name:client2passwd";
                     "subjects": [
                         {
                             "id": "s1",
-                            "cert_common_names": [
-                                "localhost"
-                            ]
+                            "link_protocols": ["tls"]
                         }
                     ],
                     "policies": [

@@ -21,8 +21,8 @@ use std::{
 use async_trait::async_trait;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, RwLock};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use zenoh_core::{zasynclock, zasyncread, zasyncwrite, zread, zwrite};
-use zenoh_link::Link;
+use zenoh_core::{zasynclock, zasyncwrite, zread, zwrite};
+use zenoh_link::{Link, LinkAuthId};
 use zenoh_protocol::{
     core::{Bound, RegionName, WhatAmI, ZenohIdProto},
     network::NetworkMessageMut,
@@ -52,9 +52,11 @@ pub(crate) struct TransportUnicastLowlatency {
     // Transport Manager
     pub(super) manager: TransportManager,
     // Transport config
-    pub(super) config: TransportConfigUnicast,
+    pub(super) config: Arc<TransportConfigUnicast>,
     // The link associated to the transport
     pub(super) link: Arc<RwLock<Option<TransportLinkUnicast>>>,
+    // What the accessors report about the link. The link itself is locked during each write.
+    link_info: Arc<SyncRwLock<Option<(Link, LinkAuthId)>>>,
     // The callback
     pub(super) callback: Arc<SyncRwLock<Option<Arc<dyn TransportPeerEventHandler>>>>,
     // Mutex for notification
@@ -82,8 +84,9 @@ impl TransportUnicastLowlatency {
     ) -> Arc<dyn TransportUnicastTrait> {
         Arc::new(TransportUnicastLowlatency {
             manager,
-            config,
+            config: Arc::new(config),
             link: Arc::new(RwLock::new(None)),
+            link_info: Arc::new(SyncRwLock::new(None)),
             callback: Arc::new(SyncRwLock::new(None)),
             status: Arc::new(AsyncMutex::new(TransportStatus::Uninitialized)),
             #[cfg(feature = "stats")]
@@ -136,8 +139,10 @@ impl TransportUnicastLowlatency {
         self.tracker.close();
         self.tracker.wait().await;
 
-        if let Some(val) = zasyncwrite!(self.link).as_ref() {
-            let _ = val.close(Some(close::reason::GENERIC)).await;
+        zwrite!(self.link_info).take();
+        let link = zasyncwrite!(self.link).take();
+        if let Some(link) = link {
+            let _ = link.close(Some(close::reason::GENERIC)).await;
         }
         let callback = zwrite!(self.callback).take();
         // Notify the callback that we have closed the transport
@@ -148,7 +153,7 @@ impl TransportUnicastLowlatency {
         // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
         // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
         drop(status_guard);
-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
+        self.manager.del_transport_unicast(&self.config).await;
         Ok(())
     }
 
@@ -187,10 +192,10 @@ impl TransportUnicastTrait for TransportUnicastLowlatency {
     }
 
     fn get_links(&self) -> Vec<Link> {
-        let handle = tokio::runtime::Handle::current();
-        let guard =
-            tokio::task::block_in_place(|| handle.block_on(async { zasyncread!(self.link) }));
-        guard.as_ref().map(|l| vec![l.link()]).unwrap_or_default()
+        zread!(self.link_info)
+            .iter()
+            .map(|(link, _)| link.clone())
+            .collect()
     }
 
     fn get_zid(&self) -> ZenohIdProto {
@@ -200,11 +205,8 @@ impl TransportUnicastTrait for TransportUnicastLowlatency {
     fn get_auth_ids(&self) -> TransportAuthId {
         // Convert LinkUnicast auth id to AuthId
         let mut transport_auth_id = TransportAuthId::new(self.get_zid());
-        let handle = tokio::runtime::Handle::current();
-        let guard =
-            tokio::task::block_in_place(|| handle.block_on(async { zasyncread!(self.link) }));
-        if let Some(val) = guard.as_ref() {
-            transport_auth_id.push_link_auth_id(val.link.get_auth_id().clone());
+        if let Some((_, auth_id)) = zread!(self.link_info).as_ref() {
+            transport_auth_id.push_link_auth_id(auth_id.clone());
         }
         // Convert usrpwd auth id to AuthId
         #[cfg(feature = "auth_usrpwd")]
@@ -287,6 +289,16 @@ impl TransportUnicastTrait for TransportUnicastLowlatency {
                 close::reason::GENERIC,
             ));
         }
+        // Authorization is per transport, so its link must be the peer that opened it.
+        if !self.config.admits(&link) {
+            let e = zerror!(
+                "Can not add Link {} with peer {}: its transport carries another KERI identity",
+                link,
+                self.config.zid,
+            );
+            let (l, asl) = link.fail();
+            return Err((e.into(), l, asl, close::reason::INVALID));
+        }
         let (link, ack, asl) = link.unpack();
         if asl.is_some() {
             return Err((
@@ -304,6 +316,7 @@ impl TransportUnicastTrait for TransportUnicastLowlatency {
         self.link_stats
             .set(self.stats.link_stats(&link_unicast.src, &link_unicast.dst))
             .unwrap();
+        *zwrite!(self.link_info) = Some((link.link(), link.link.get_auth_id().clone()));
         *guard = Some(link);
         drop(guard);
 

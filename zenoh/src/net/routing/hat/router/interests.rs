@@ -67,7 +67,7 @@ impl HatInterestTrait for Hat {
         _interest_id: InterestId,
     ) -> RouteCurrentDeclareResult {
         debug_assert!(self.region().bound().is_north());
-        debug_assert!(ctx.src_face.region.bound().is_south());
+        debug_assert!(ctx.src_face.region.bound().is_north());
 
         RouteCurrentDeclareResult::Noop
     }

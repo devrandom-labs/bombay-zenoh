@@ -35,7 +35,7 @@ use crate::unicast::establishment::ext::auth::UsrPwdId;
 use crate::{
     common::batch::BatchConfig,
     unicast::{
-        establishment::{compute_sn, ext, OpenFsm},
+        establishment::{compute_sn, ext, is_valid_initial_sn, may_act_as, OpenFsm},
         link::{
             LinkUnicastWithOpenAck, TransportLinkUnicast, TransportLinkUnicastConfig,
             TransportLinkUnicastDirection,
@@ -545,6 +545,17 @@ impl<'a, 'b: 'a> OpenFsm for &'a mut OpenLink<'b> {
             }
         };
 
+        // Reject a sequence number that the transport could not be initialized with
+        if !is_valid_initial_sn(open_ack.initial_sn, state.transport.resolution) {
+            let e = zerror!(
+                "Rejecting OpenAck on {}: initial SN {} exceeds the negotiated resolution",
+                link,
+                open_ack.initial_sn,
+            );
+            tracing::error!("{}", e);
+            return Err((e.into(), Some(close::reason::INVALID)));
+        }
+
         // Extension QoS
         self.ext_qos
             .recv_open_ack((&mut state.transport.ext_qos, open_ack.ext_qos))
@@ -728,6 +739,23 @@ pub(crate) async fn open_link(
         }
     }
 
+    // The peer may not claim a wider role than its link identity proves. A client is exempt: it
+    // relays nothing and learns no topology, and it dials nodes of other meshes, whose identity is
+    // federated whatever they are at home.
+    let identity = link_unicast.link.get_auth_id().keri_identity();
+    if !manager.config.whatami.is_client() && !may_act_as(identity, iack_out.other_whatami) {
+        let e = zerror!(
+            "Rejecting InitAck on {} from {}: {:?} may not act as {}",
+            link_unicast,
+            iack_out.other_zid,
+            identity,
+            iack_out.other_whatami,
+        );
+        tracing::warn!("{}", e);
+        let _ = link_unicast.close(Some(close::reason::INVALID)).await;
+        return Err(e.into());
+    }
+
     // Open handshake
     let osyn_in = SendOpenSynIn {
         mine_zid: manager.config.zid,
@@ -769,6 +797,7 @@ pub(crate) async fn open_link(
         auth_id: UsrPwdId(None),
         patch: state.transport.ext_patch.get(),
         region_name: state.transport.ext_region_name.other_region_name(),
+        identity: link_unicast.link.get_auth_id().keri_identity().cloned(),
     };
 
     let o_config = TransportLinkUnicastConfig {

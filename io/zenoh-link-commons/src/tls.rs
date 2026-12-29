@@ -1,128 +1,107 @@
-use alloc::vec::Vec;
+//
+// Copyright (c) 2023 ZettaScale Technology
+//
+// This program and the accompanying materials are made available under the
+// terms of the Eclipse Public License 2.0 which is available at
+// http://www.eclipse.org/legal/epl-2.0, or the Apache License, Version 2.0
+// which is available at https://www.apache.org/licenses/LICENSE-2.0.
+//
+// SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+//
+// Contributors:
+//   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
+//
 
-use rustls::{
-    client::{
-        danger::{ServerCertVerified, ServerCertVerifier},
-        verify_server_cert_signed_by_trust_anchor,
-    },
-    crypto::{verify_tls12_signature, verify_tls13_signature},
-    pki_types::{CertificateDer, ServerName, UnixTime},
-    server::ParsedCertificate,
-    RootCertStore,
-};
-use webpki::ALL_VERIFICATION_ALGS;
+//! CA-free TLS 1.3 configuration supplied programmatically by the session owner.
+
+use alloc::sync::Arc;
+#[cfg(feature = "tls")]
+use core::fmt;
+
+#[cfg(feature = "tls")]
+use rustls::{pki_types::CertificateDer, ClientConfig, ServerConfig};
+use serde::Serialize;
+use zenoh_protocol::core::EndPoint;
+#[cfg(feature = "tls")]
+use zenoh_result::ZResult;
+
+/// What the remote peer of a link proved it may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub enum VerifiedLinkScope {
+    /// Peer presented a valid intra-cluster member capability / admission proof (speaks only for its own `node_aid`).
+    ClusterMember,
+    /// Peer presented a valid intra-cluster router capability / admission proof (authorized to relay cluster routes).
+    ClusterRouter,
+    /// Point-to-point cross-domain federated link (`app.dial` -> `.expose_federated()`).
+    FederatedPointToPoint,
+}
+
+/// The KERI identity a remote peer proved during the TLS 1.3 handshake.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct VerifiedLinkIdentity {
+    pub node_aid: Arc<str>,
+    pub runtime_id: Arc<str>,
+    pub link_scope: VerifiedLinkScope,
+}
+
+/// Which side of the handshake the certificates under extraction came from.
+#[derive(Clone, Copy, Debug)]
+pub enum VerifiedPeerDirection<'a> {
+    /// The peer dialed this node's listener.
+    InboundClient,
+    /// This node dialed the peer at the given endpoint.
+    OutboundServer(&'a EndPoint),
+}
+
+/// Supplies the server configuration for each accepted TCP connection.
+#[cfg(feature = "tls")]
+pub type ServerConfigSource = Arc<dyn Fn() -> Arc<ServerConfig> + Send + Sync>;
+
+/// Supplies the client configuration for each dialed endpoint.
+#[cfg(feature = "tls")]
+pub type ClientConfigSource = Arc<dyn Fn(&EndPoint) -> ZResult<Arc<ClientConfig>> + Send + Sync>;
+
+/// Derives the peer identity from the certificates of a completed handshake.
+#[cfg(feature = "tls")]
+pub type PeerIdentityExtractor = Arc<
+    dyn Fn(&[CertificateDer<'_>], VerifiedPeerDirection<'_>) -> ZResult<VerifiedLinkIdentity>
+        + Send
+        + Sync,
+>;
+
+/// The complete TLS 1.3 policy of one session.
+///
+/// Each session owns its value, so sessions with different identities and
+/// verifiers can share a process.
+#[cfg(feature = "tls")]
+#[derive(Clone)]
+pub struct ProgrammaticTlsConfig {
+    /// Called once per accepted TCP connection, so a rotated certificate applies to the
+    /// next connection without restarting the listener. `None` refuses to listen.
+    pub server_config: Option<ServerConfigSource>,
+    /// Called once per dialed endpoint, so each endpoint can pin its own expected peer.
+    pub client_config: ClientConfigSource,
+    /// Called once per completed handshake. An error closes the connection before
+    /// any Zenoh byte is exchanged.
+    pub extract_peer_identity: PeerIdentityExtractor,
+}
+
+#[cfg(feature = "tls")]
+impl fmt::Debug for ProgrammaticTlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProgrammaticTlsConfig")
+            .field("listens", &self.server_config.is_some())
+            .finish_non_exhaustive()
+    }
+}
 
 pub mod config {
-    pub const TLS_ROOT_CA_CERTIFICATE_FILE: &str = "root_ca_certificate_file";
-    pub const TLS_ROOT_CA_CERTIFICATE_RAW: &str = "root_ca_certificate_raw";
-    pub const TLS_ROOT_CA_CERTIFICATE_BASE64: &str = "root_ca_certificate_base64";
-
-    pub const TLS_LISTEN_PRIVATE_KEY_FILE: &str = "listen_private_key_file";
-    pub const TLS_LISTEN_PRIVATE_KEY_RAW: &str = "listen_private_key_raw";
-    pub const TLS_LISTEN_PRIVATE_KEY_BASE64: &str = "listen_private_key_base64";
-
-    pub const TLS_LISTEN_CERTIFICATE_FILE: &str = "listen_certificate_file";
-    pub const TLS_LISTEN_CERTIFICATE_RAW: &str = "listen_certificate_raw";
-    pub const TLS_LISTEN_CERTIFICATE_BASE64: &str = "listen_certificate_base64";
-
-    pub const TLS_CONNECT_PRIVATE_KEY_FILE: &str = "connect_private_key_file";
-    pub const TLS_CONNECT_PRIVATE_KEY_RAW: &str = "connect_private_key_raw";
-    pub const TLS_CONNECT_PRIVATE_KEY_BASE64: &str = "connect_private_key_base64";
-
-    pub const TLS_CONNECT_CERTIFICATE_FILE: &str = "connect_certificate_file";
-    pub const TLS_CONNECT_CERTIFICATE_RAW: &str = "connect_certificate_raw";
-    pub const TLS_CONNECT_CERTIFICATE_BASE64: &str = "connect_certificate_base64";
-
-    pub const TLS_ENABLE_MTLS: &str = "enable_mtls";
-    pub const TLS_ENABLE_MTLS_DEFAULT: bool = false;
-
-    pub const TLS_VERIFY_NAME_ON_CONNECT: &str = "verify_name_on_connect";
-    pub const TLS_VERIFY_NAME_ON_CONNECT_DEFAULT: bool = true;
-
     pub const TLS_CLOSE_LINK_ON_EXPIRATION: &str = "close_link_on_expiration";
     pub const TLS_CLOSE_LINK_ON_EXPIRATION_DEFAULT: bool = false;
-
-    pub const TLS_USE_PUBLIC_PKI: &str = "use_public_pki";
-    pub const TLS_USE_PUBLIC_PKI_DEFAULT: bool = true;
 
     /// The time duration in milliseconds to wait for the TLS handshake to complete.
     pub const TLS_HANDSHAKE_TIMEOUT_MS: &str = "tls_handshake_timeout_ms";
     pub const TLS_HANDSHAKE_TIMEOUT_MS_DEFAULT: u64 = 10_000;
-}
-
-impl ServerCertVerifier for WebPkiVerifierAnyServerName {
-    /// Will verify the certificate is valid in the following ways:
-    /// - Signed by a  trusted `RootCertStore` CA
-    /// - Not Expired
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let cert = ParsedCertificate::try_from(end_entity)?;
-        verify_server_cert_signed_by_trust_anchor(
-            &cert,
-            &self.roots,
-            intermediates,
-            now,
-            ALL_VERIFICATION_ALGS,
-        )?;
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-/// `ServerCertVerifier` that verifies that the server is signed by a trusted root, but allows any serverName
-/// see the trait impl for more information.
-#[derive(Debug)]
-pub struct WebPkiVerifierAnyServerName {
-    roots: RootCertStore,
-}
-
-#[allow(unreachable_pub)]
-impl WebPkiVerifierAnyServerName {
-    /// Constructs a new `WebPkiVerifierAnyServerName`.
-    ///
-    /// `roots` is the set of trust anchors to trust for issuing server certs.
-    pub fn new(roots: RootCertStore) -> Self {
-        Self { roots }
-    }
 }
 
 pub mod expiration {

@@ -18,6 +18,9 @@ class PackagedQueryEvidence(unittest.TestCase):
         owner["dependencies"] = [{"name": "bombay-zenoh", "rename": "zenoh-test"}]
         with self.assertRaisesRegex(AssertionError, "self-dev alias"):
             verify_query_profile(metadata, manifest)
+        owner["dependencies"] = [{"name": "zenoh-test-tls"}]
+        with self.assertRaisesRegex(AssertionError, "self-dev alias"):
+            verify_query_profile(metadata, manifest)
         owner["dependencies"] = []
         metadata["resolve"]["nodes"][0]["features"] = ["default", "internal", "transport_tls", "unstable"]
         with self.assertRaisesRegex(AssertionError, "only default TLS"):
@@ -101,7 +104,8 @@ class PackagedQueryEvidence(unittest.TestCase):
                      ReleaseKind.TLS_CREDENTIAL_SUCCESSOR, ReleaseKind.MATCHING_SUCCESSOR,
                      ReleaseKind.SESSION_STARTUP_SUCCESSOR, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,
                      ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,
-                     ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR):
+                     ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR,
+                     ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR):
             manifest = Path("/tmp/packaged/Cargo.toml")
             owner = {"id": "owner", "manifest_path": str(manifest), "dependencies": []}
             expected_versions = {"zenoh-link-commons": "1.10.2", "zenoh-link-tls": "1.10.3",
@@ -166,6 +170,10 @@ class PackagedQueryEvidence(unittest.TestCase):
                 expected_sdk = "1.13.1"
                 selected = CONFIGURATION_CANDIDATES
                 immutable_owner = "bombay-zenoh-link-commons"
+            elif kind is ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR:
+                expected_versions = {"zenoh-link-commons": "1.10.4", "zenoh-link-tls": "1.11.3",
+                                     "zenoh-link": "1.11.3", "zenoh-transport": "1.10.13"}
+                expected_sdk = "1.14.0"
             self.assertEqual(selected - {"zenoh"}, set(expected_versions))
             sdk_version = version("zenoh", kind)
             self.assertEqual(sdk_version, expected_sdk)
@@ -214,7 +222,7 @@ class PackagedQueryEvidence(unittest.TestCase):
 
     def test_source_profiles_refuse_conflicting_release_kinds(self):
         registry_kind = query_release_kind(QuerySourceProfile.REGISTRY, None)
-        self.assertIs(registry_kind, ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR)
+        self.assertIs(registry_kind, ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR)
         for profile, expected in ((QuerySourceProfile.CONFIGURATION_COHORT, ReleaseKind.CONFIGURATION_SUCCESSOR),
                                   (QuerySourceProfile.TLS_SECURITY_COHORT, ReleaseKind.TLS_SECURITY_SUCCESSOR),
                                   (QuerySourceProfile.TLS_INGRESS_COHORT, ReleaseKind.TLS_INGRESS_SUCCESSOR),
@@ -229,7 +237,9 @@ class PackagedQueryEvidence(unittest.TestCase):
                                   (QuerySourceProfile.RESPONSE_FINAL_AND_TOPIC_REVOCATION_COHORT,
                                    ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR),
                                   (QuerySourceProfile.QUERY_SLOT_AND_ROUTER_CLOSE_COHORT,
-                                   ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR)):
+                                   ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR),
+                                  (QuerySourceProfile.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_COHORT,
+                                   ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR)):
             default_kind = query_release_kind(profile, None)
             self.assertIs(default_kind, expected)
             for kind in ReleaseKind:
@@ -259,6 +269,9 @@ class PackagedQueryEvidence(unittest.TestCase):
             verify_query_profile(metadata, manifest, ("test", "transport_tls"))
         dependency["source"] = "registry+https://github.com/rust-lang/crates.io-index"
         owner["dependencies"] = [{"name": "bombay-zenoh", "rename": "zenoh-test"}]
+        with self.assertRaisesRegex(AssertionError, "self-dev alias"):
+            verify_query_profile(metadata, manifest, ("test", "transport_tls"))
+        owner["dependencies"] = [{"name": "zenoh-test-tls"}]
         with self.assertRaisesRegex(AssertionError, "self-dev alias"):
             verify_query_profile(metadata, manifest, ("test", "transport_tls"))
 

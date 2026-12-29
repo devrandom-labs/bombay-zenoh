@@ -25,7 +25,7 @@ use zenoh_protocol::{
     core::Region,
     network::{
         declare::{self},
-        interest::{InterestId, InterestMode, InterestOptions},
+        interest::{self, InterestId, InterestMode, InterestOptions},
         Declare, DeclareBody, DeclareFinal, Interest,
     },
 };
@@ -119,6 +119,60 @@ pub(crate) fn finalize_pending_interest(
     }
 }
 
+/// Retires the interests sent to `face` on behalf of `retired`.
+///
+/// The caller must disable the routes afterwards, because they depend on the finalized interests.
+pub(crate) fn retire_local_interests(face: &mut FaceState, retired: &RemoteInterest) {
+    let ids = face
+        .local_interests
+        .iter()
+        .filter(|(_, local)| *local == retired)
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+
+    for id in ids {
+        face.local_interests.remove(&id);
+        face.primitives.send_interest(RoutingContext::with_expr(
+            &mut Interest {
+                id,
+                mode: InterestMode::Final,
+                // NOTE: InterestMode::Final options are undefined in the current protocol specification,
+                // they are initialized here for internal use by local egress interceptors.
+                options: retired.options,
+                wire_expr: None,
+                ext_qos: interest::ext::QoSType::INTEREST,
+                ext_tstamp: None,
+                ext_nodeid: interest::ext::NodeIdType::DEFAULT,
+            },
+            retired
+                .res
+                .as_ref()
+                .map(|res| res.expr().to_string())
+                .unwrap_or_default(),
+        ));
+    }
+
+    // An interest that is gone no longer reports new declarations, so a resource stays finalized
+    // only if another interest still covers it.
+    let still_covered = |wanted: fn(&InterestOptions) -> bool| {
+        face.local_interests
+            .values()
+            .any(|local| local.finalized && local.res == retired.res && wanted(&local.options))
+    };
+    let subscribers = still_covered(InterestOptions::subscribers);
+    let queryables = still_covered(InterestOptions::queryables);
+    if let Some(ctx) = retired
+        .res
+        .clone()
+        .as_mut()
+        .and_then(|res| get_mut_unchecked(res).face_ctxs.get_mut(&face.id))
+        .map(get_mut_unchecked)
+    {
+        ctx.subscriber_interest_finalized = subscribers;
+        ctx.queryable_interest_finalized = queryables;
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CurrentInterestCleanup {
     tables: Arc<TablesLock>,
@@ -190,6 +244,32 @@ impl Timed for CurrentInterestCleanup {
 }
 
 impl Face {
+    /// Returns whether this node serves the interests received from this face.
+    ///
+    /// The answer is the same for every mode, so that no face can finalize an interest that it
+    /// could not have declared.
+    fn serves_interests(&self) -> bool {
+        let region = self.state.region;
+
+        if region.bound().is_north()
+            && !(self.state.whatami.is_peer()
+                && zread!(self.tables.tables).hats[region].mode().is_peer())
+        {
+            tracing::error!(
+                src = %self.state,
+                "Ignoring interest from non-peer north-bound face (illegal)"
+            );
+            return false;
+        }
+
+        if self.state.whatami.is_router() {
+            tracing::warn!("Ignoring interest from router (unsupported)");
+            return false;
+        }
+
+        true
+    }
+
     #[tracing::instrument(
         level = "debug", 
         skip(self, msg, send_declare),
@@ -204,16 +284,7 @@ impl Face {
     pub(crate) fn interest(&self, msg: &mut Interest, send_declare: &mut SendDeclare) {
         let region = self.state.region;
 
-        if region.bound().is_north() && !self.state.whatami.is_peer() {
-            tracing::error!(
-                src = %self.state,
-                "Ignoring interest from non-peer north-bound face (illegal)"
-            );
-            return;
-        }
-
-        if self.state.whatami.is_router() {
-            tracing::warn!("Ignoring interest from router (unsupported)");
+        if !self.serves_interests() {
             return;
         }
 
@@ -347,6 +418,10 @@ impl Face {
         ret
     )]
     pub(crate) fn interest_final(&self, msg: &Interest) {
+        if !self.serves_interests() {
+            return;
+        }
+
         let mut wtables = zwrite!(self.tables.tables);
         let tables = &mut *wtables;
 
@@ -354,7 +429,9 @@ impl Face {
             tables_lock: &self.tables,
             tables: &mut tables.data,
             src_face: &mut self.state.clone(),
-            send_declare: &mut |_, _| unreachable!(),
+            send_declare: &mut |_, _| {
+                tracing::error!("Ignoring declaration caused by the end of an interest");
+            },
         };
 
         // Retain both retired stores' resource references until their cleanup cuts.
@@ -367,7 +444,17 @@ impl Face {
         let region = ctx.src_face.region;
 
         if let Some(retired_interest) = hats[region].unregister_interest(ctx.reborrow(), msg) {
-            hats[Region::North].route_interest_final(ctx, msg, &retired_interest);
+            // The upstream interests do not name their owner, so they stay until no south-bound
+            // face holds an equal one.
+            let still_held = hats
+                .values()
+                .flat_map(|hat| hat.remote_interests(ctx.tables))
+                .any(|held| {
+                    held.options == retired_interest.options && held.res == retired_interest.res
+                });
+            if region.bound().is_south() && !still_held {
+                hats[Region::North].route_interest_final(ctx, msg, &retired_interest);
+            }
             if let Some(mut resource) = retired_interest.res {
                 Resource::clean(&mut resource);
             }

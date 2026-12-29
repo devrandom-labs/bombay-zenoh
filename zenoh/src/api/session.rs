@@ -48,11 +48,13 @@ use zenoh_config::{
 use zenoh_config::{wrappers::EntityGlobalId, GenericConfig};
 use zenoh_core::{zconfigurable, zread, Resolve, ResolveClosure, Wait};
 use zenoh_keyexpr::keyexpr_tree::{IKeyExprTree, IKeyExprTreeNode, KeBoxTree};
+#[cfg(feature = "transport_tls")]
+use zenoh_link::ProgrammaticTlsConfig;
 use zenoh_protocol::{
     core::{
         key_expr::{keyexpr, OwnedKeyExpr},
-        AtomicExprId, CongestionControl, EntityId, ExprId, Parameters, Reliability, WireExpr,
-        ZenohIdProto, EMPTY_EXPR_ID,
+        AtomicExprId, CongestionControl, EntityId, ExprId, Locator, Parameters, Reliability,
+        WireExpr, ZenohIdProto, EMPTY_EXPR_ID,
     },
     network::{
         self,
@@ -125,6 +127,7 @@ use crate::{
         subscriber::{SubscriberKind, SubscriberState},
         Id,
     },
+    link::LinkFrameAuthorizer,
     net::{
         primitives::Primitives,
         runtime::{GenericRuntime, RuntimeBuilder},
@@ -1199,6 +1202,14 @@ impl Session {
         }
     }
 
+    /// Returns the locators this session listens on, loopback included.
+    ///
+    /// A listener on port `0` is reported with the port that the OS assigned. A listener
+    /// configured to retry in the background is reported once it is bound.
+    pub fn bound_locators(&self) -> Vec<Locator> {
+        self.0.runtime.get_locators()
+    }
+
     /// Returns the [`ShmProviderState`](ShmProviderState) associated with the current [`Session`](Session)’s [`Runtime`](Runtime).
     ///
     /// Each [`Runtime`](Runtime) may create its own provider to manage internal optimizations.
@@ -1583,6 +1594,8 @@ impl Session {
     pub(super) async fn open_owned(
         config: Config,
         cancellation: tokio_util::sync::CancellationToken,
+        #[cfg(feature = "transport_tls")] programmatic_tls: Option<ProgrammaticTlsConfig>,
+        link_authorizer: Option<Arc<dyn LinkFrameAuthorizer>>,
         #[cfg(test)] observe: Option<
             tokio::sync::oneshot::Sender<crate::net::runtime::WeakRuntime>,
         >,
@@ -1599,7 +1612,11 @@ impl Session {
         let aggregated_subscribers = config.0.aggregation().subscribers().clone();
         let aggregated_publishers = config.0.aggregation().publishers().clone();
         #[allow(unused_mut)] // Required for shared-memory
-        let mut runtime = RuntimeBuilder::new(config);
+        let mut runtime = RuntimeBuilder::new(config).link_authorizer(link_authorizer);
+        #[cfg(feature = "transport_tls")]
+        {
+            runtime = runtime.programmatic_tls(programmatic_tls);
+        }
         #[cfg(feature = "shared-memory")]
         {
             runtime = runtime.shm_clients(shm_clients);
@@ -3980,7 +3997,8 @@ impl Closeable for Session {
 #[cfg(all(test, feature = "transport_tls"))]
 mod close_observers {
     use super::{
-        tls_configuration, Closee, MatchingStatusType, Primitives, Session, SessionCloseArgs,
+        open_tls_session, tls_configuration, Closee, MatchingStatusType, Primitives, Session,
+        SessionCloseArgs,
     };
     use crate::{
         handlers::{CallbackDrop, FifoChannel, IntoHandler},
@@ -4017,14 +4035,14 @@ mod close_observers {
     async fn a_closed_router_can_be_dropped_on_the_callers_thread() {
         let mut config = tls_configuration();
         config.set_mode(Some(WhatAmI::Router)).unwrap();
-        let session = crate::open(config).start().await.unwrap();
+        let session = open_tls_session(config).start().await.unwrap();
         session.close().await.unwrap();
         drop(session);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn closed_session_cannot_accept_another_publication() {
-        let session = crate::open(tls_configuration()).start().await.unwrap();
+        let session = open_tls_session(tls_configuration()).start().await.unwrap();
         let subscriber = session
             .declare_subscriber("close/publication")
             .with(FifoChannel::new(1))
@@ -4062,7 +4080,7 @@ mod close_observers {
             .endpoints
             .set(vec!["tls/127.0.0.1:0".parse().unwrap()])
             .unwrap();
-        let session = crate::open(config).start().await.unwrap();
+        let session = open_tls_session(config).start().await.unwrap();
         let address = session.runtime().static_runtime().unwrap().get_locators()[0]
             .address()
             .as_str()
@@ -4089,7 +4107,7 @@ mod close_observers {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn two_callback_destructors_can_close_their_own_session() {
-        let session = crate::open(tls_configuration()).start().await.unwrap();
+        let session = open_tls_session(tls_configuration()).start().await.unwrap();
         let (report, reports) = mpsc::channel();
         for _ in 0..2 {
             let closing = session.clone();
@@ -4109,7 +4127,7 @@ mod close_observers {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn another_close_waits_until_the_subscriber_channel_is_retired() {
-        let session = crate::open(tls_configuration()).start().await.unwrap();
+        let session = open_tls_session(tls_configuration()).start().await.unwrap();
         let subscriber = session
             .declare_subscriber("close/channel")
             .with(FifoChannel::new(1))
@@ -5895,7 +5913,7 @@ mod tls_connections {
     use tokio::sync::Semaphore;
     use zenoh_config::{Config, WhatAmI};
 
-    use super::tls_configuration;
+    use super::{open_tls_session, tls_configuration};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn oversized_tls_connection_limit_refuses_startup() {
@@ -5941,7 +5959,7 @@ mod tls_connections {
                     .tls
                     .set_max_connections(NonZeroUsize::new(limit))
                     .unwrap();
-                let router = crate::open(listening).await.unwrap();
+                let router = open_tls_session(listening).await.unwrap();
                 let [locator]: [_; 1] = router.info().locators().await.try_into().unwrap();
                 let address = locator.address();
                 let port = address.as_str().rsplit(':').next().unwrap();
@@ -5954,7 +5972,7 @@ mod tls_connections {
                         .endpoints
                         .set(vec![endpoint.parse().unwrap()])
                         .unwrap();
-                    crate::open(config)
+                    open_tls_session(config)
                 };
 
                 let client = connect().await.unwrap();
@@ -5994,6 +6012,197 @@ mod tls_connections {
 }
 
 #[cfg(all(test, feature = "transport_tls"))]
+mod test_tls {
+    use std::sync::{Arc, OnceLock};
+
+    use rcgen::{CertificateParams, IsCa, KeyPair, PKCS_ED25519};
+    use rustls::{
+        client::{
+            danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+            Resumption,
+        },
+        crypto::{aws_lc_rs, verify_tls13_signature_with_raw_key, CryptoProvider},
+        pki_types::{
+            CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, SubjectPublicKeyInfoDer,
+            UnixTime,
+        },
+        server::danger::{ClientCertVerified, ClientCertVerifier},
+        sign::{CertifiedKey, SingleCertAndKey},
+        version::TLS13,
+        ClientConfig, DigitallySignedStruct, DistinguishedName, Error, ServerConfig,
+        SignatureScheme,
+    };
+    use x509_parser::prelude::{FromDer, X509Certificate};
+    use zenoh_link::ProgrammaticTlsConfig;
+    use zenoh_link_commons::{VerifiedLinkIdentity, VerifiedLinkScope};
+
+    #[derive(Debug)]
+    struct RawKeyTls13Verifier(Arc<CryptoProvider>);
+
+    impl RawKeyTls13Verifier {
+        fn verify_sig(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            let (_, parsed) = X509Certificate::from_der(cert)
+                .map_err(|e| Error::General(format!("malformed peer certificate: {e}")))?;
+            verify_tls13_signature_with_raw_key(
+                message,
+                &SubjectPublicKeyInfoDer::from(parsed.public_key().raw),
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    impl ServerCertVerifier for RawKeyTls13Verifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, Error> {
+            X509Certificate::from_der(end_entity)
+                .map(|_| ServerCertVerified::assertion())
+                .map_err(|e| Error::General(format!("malformed server certificate: {e}")))
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Err(Error::General("TLS 1.2 is not supported".to_owned()))
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            self.verify_sig(message, cert, dss)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.schemes()
+        }
+    }
+
+    impl ClientCertVerifier for RawKeyTls13Verifier {
+        fn root_hint_subjects(&self) -> &[DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: UnixTime,
+        ) -> Result<ClientCertVerified, Error> {
+            X509Certificate::from_der(end_entity)
+                .map(|_| ClientCertVerified::assertion())
+                .map_err(|e| Error::General(format!("malformed client certificate: {e}")))
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Err(Error::General("TLS 1.2 is not supported".to_owned()))
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            self.verify_sig(message, cert, dss)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.schemes()
+        }
+    }
+
+    pub(crate) fn open_tls_config() -> ProgrammaticTlsConfig {
+        static TLS: OnceLock<ProgrammaticTlsConfig> = OnceLock::new();
+        TLS.get_or_init(|| {
+            let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+            let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+            params.is_ca = IsCa::NoCa;
+            let certificate = params.self_signed(&key).unwrap().der().clone();
+            let provider = Arc::new(aws_lc_rs::default_provider());
+            let signer = provider
+                .key_provider
+                .load_private_key(PrivateKeyDer::from(PrivatePkcs8KeyDer::from(
+                    key.serialize_der(),
+                )))
+                .unwrap();
+            let resolver = Arc::new(SingleCertAndKey::from(Arc::new(CertifiedKey::new(
+                vec![certificate],
+                signer,
+            ))));
+            let verifier = Arc::new(RawKeyTls13Verifier(Arc::clone(&provider)));
+
+            let mut server = ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&TLS13])
+                .unwrap()
+                .with_client_cert_verifier(verifier.clone())
+                .with_cert_resolver(resolver.clone());
+            server.send_tls13_tickets = 0;
+            let server = Arc::new(server);
+
+            let mut client = ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_client_cert_resolver(resolver);
+            client.resumption = Resumption::disabled();
+            let client = Arc::new(client);
+
+            ProgrammaticTlsConfig {
+                server_config: Some(Arc::new(move || Arc::clone(&server))),
+                client_config: Arc::new(move |_| Ok(Arc::clone(&client))),
+                extract_peer_identity: Arc::new(|_, _| {
+                    Ok(VerifiedLinkIdentity {
+                        node_aid: "B_node".into(),
+                        runtime_id: "rt-B_node".into(),
+                        link_scope: VerifiedLinkScope::ClusterRouter,
+                    })
+                }),
+            }
+        })
+        .clone()
+    }
+}
+
+#[cfg(all(test, feature = "transport_tls"))]
+pub(crate) use test_tls::open_tls_config;
+
+#[cfg(all(test, feature = "transport_tls"))]
+pub(crate) fn open_tls_session<TryIntoConfig>(config: TryIntoConfig) -> OpenBuilder<TryIntoConfig>
+where
+    TryIntoConfig: TryInto<Config, Error: std::fmt::Debug> + Send + 'static,
+{
+    // These tests link routers with each other, which takes a router identity.
+    crate::open(config).with_programmatic_tls(open_tls_config())
+}
+
+#[cfg(all(test, feature = "transport_tls"))]
 pub(crate) fn tls_configuration() -> zenoh_config::Config {
     let mut config = zenoh_config::Config::default();
     config.set_mode(Some(zenoh_config::WhatAmI::Peer)).unwrap();
@@ -6004,31 +6213,6 @@ pub(crate) fn tls_configuration() -> zenoh_config::Config {
     config
         .set_queries_max_retained(std::num::NonZeroUsize::new(2))
         .unwrap();
-    let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/declaration-pressure");
-    for (field, file) in [
-        ("root_ca_certificate", "root-ca.pem"),
-        ("listen_certificate", "localhost-certificate.pem"),
-        ("listen_private_key", "localhost-private-key.pem"),
-        ("connect_certificate", "localhost-certificate.pem"),
-        ("connect_private_key", "localhost-private-key.pem"),
-    ] {
-        config
-            .insert_json5(
-                &format!("transport/link/tls/{field}"),
-                &serde_json::to_string(&fixtures.join(file)).unwrap(),
-            )
-            .unwrap();
-    }
-    config
-        .insert_json5("transport/link/tls/enable_mtls", "true")
-        .unwrap();
-    config
-        .insert_json5("transport/link/tls/verify_name_on_connect", "true")
-        .unwrap();
-    config
-        .insert_json5("transport/link/tls/use_public_pki", "false")
-        .unwrap();
     config
 }
 
@@ -6036,7 +6220,7 @@ pub(crate) fn tls_configuration() -> zenoh_config::Config {
 mod unicast_receive_budget {
     use std::{num::NonZeroU32, time::Duration};
 
-    use super::tls_configuration;
+    use super::{open_tls_session, tls_configuration};
 
     use crate::{handlers::FifoChannel, query::ConsolidationMode, sample::Locality};
 
@@ -6051,7 +6235,7 @@ mod unicast_receive_budget {
             .rx
             .set_unicast_buffer_limit(NonZeroU32::new(32_768))
             .unwrap();
-        let opened = crate::open(config).await;
+        let opened = open_tls_session(config).await;
         let cause = match opened {
             Err(cause) => cause,
             Ok(session) => {
@@ -6091,7 +6275,7 @@ mod unicast_receive_budget {
             .rx
             .set_unicast_buffer_limit(NonZeroU32::new(32_768))
             .unwrap();
-        let receiver = crate::open(receiving).await.unwrap();
+        let receiver = open_tls_session(receiving).await.unwrap();
         let info = receiver.info();
         let initially_charged = info.unicast_receive_bytes();
         let locators = receiver.runtime().static_runtime().unwrap().get_locators();
@@ -6120,7 +6304,7 @@ mod unicast_receive_budget {
             .tx
             .set_batch_size(batch_bytes)
             .unwrap();
-        let sender = crate::open(sending).await.unwrap();
+        let sender = open_tls_session(sending).await.unwrap();
         let querier = sender
             .declare_querier(key)
             .allowed_destination(Locality::Remote)

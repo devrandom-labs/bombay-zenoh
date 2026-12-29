@@ -138,6 +138,8 @@ pub struct FaceState {
     pub(crate) hats: RegionMap<Box<dyn Any + Send + Sync>>,
     pub(crate) task_controller: TaskController,
     pub(crate) is_local: bool,
+    /// Whether the peer was admitted point to point, so that nothing it sends may be relayed.
+    pub(crate) is_federated: bool,
     #[cfg(feature = "stats")]
     pub(crate) stats: Option<zenoh_stats::TransportStats>,
 }
@@ -172,6 +174,7 @@ impl FaceStateBuilder {
             hats,
             task_controller: TaskController::default(),
             is_local: false,
+            is_federated: false,
             #[cfg(feature = "stats")]
             stats: None,
         })
@@ -200,6 +203,11 @@ impl FaceStateBuilder {
         self
     }
 
+    pub(crate) fn federated(mut self, is_federated: bool) -> Self {
+        self.0.is_federated = is_federated;
+        self
+    }
+
     #[cfg(feature = "stats")]
     pub(crate) fn stats(mut self, stats: zenoh_stats::TransportStats) -> Self {
         self.0.stats = Some(stats);
@@ -217,6 +225,12 @@ impl FaceStateBuilder {
 }
 
 impl FaceState {
+    /// Whether this node may hand over to `dst` what it received from this face.
+    #[inline]
+    pub(crate) fn may_relay_to(&self, dst: &FaceState) -> bool {
+        !self.is_federated || dst.is_local
+    }
+
     #[inline]
     pub(crate) fn get_mapping(
         &self,

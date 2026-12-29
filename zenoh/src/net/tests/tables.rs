@@ -14,7 +14,6 @@
 use std::{
     env,
     io::{self, BufRead, Write},
-    path::Path,
     process::{ChildStdin, Command, Stdio},
     sync::Arc,
     time::Duration,
@@ -87,7 +86,6 @@ fn declaration_config(
     mode: WhatAmI,
     listen: Vec<&str>,
     connect: Vec<&str>,
-    certificates: &Path,
 ) -> ZResult<SessionConfig> {
     SessionConfig::from_json5(
         &json!({
@@ -98,14 +96,7 @@ fn declaration_config(
                 "multicast": { "enabled": false, "listen": false },
                 "gossip": { "enabled": false }
             },
-            "transport": { "link": { "protocols": ["tls"], "tls": {
-                "root_ca_certificate": certificates.join("root-ca.pem"),
-                "listen_certificate": certificates.join("localhost-certificate.pem"),
-                "listen_private_key": certificates.join("localhost-private-key.pem"),
-                "connect_certificate": certificates.join("localhost-certificate.pem"),
-                "connect_private_key": certificates.join("localhost-private-key.pem"),
-                "enable_mtls": true, "verify_name_on_connect": true, "use_public_pki": false
-            } } }
+            "transport": { "link": { "protocols": ["tls"] } }
         })
         .to_string(),
     )
@@ -199,7 +190,7 @@ fn schedule_declaration(
 async fn declaration_producer() {
     let config =
         SessionConfig::from_json5(&env::var("BOMBAY_DECLARATION_CONFIG").unwrap()).unwrap();
-    let session = crate::open(config).await.unwrap();
+    let session = crate::api::session::open_tls_session(config).await.unwrap();
     let transports = session.runtime().static_runtime().unwrap().manager();
     let mut transport = None;
     let mut declarations = Vec::new();
@@ -264,10 +255,8 @@ async fn declaration_producer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires BOMBAY_DECLARATION_CERTIFICATES containing the public TLS fixture"]
+#[ignore = "spawns a producer subprocess that applies declaration pressure"]
 async fn declarations_outside_acl_retain_resources() {
-    let certificates = env::var("BOMBAY_DECLARATION_CERTIFICATES").unwrap();
-    let certificates = Path::new(&certificates);
     for owner_mode in [WhatAmI::Peer, WhatAmI::Router] {
         let producer_mode = match owner_mode {
             WhatAmI::Peer => WhatAmI::Peer,
@@ -276,8 +265,7 @@ async fn declarations_outside_acl_retain_resources() {
         };
         // Native TLS selects the first resolved address, so bind and connect
         // must use the same hostname to preserve the loopback address family.
-        let mut config =
-            declaration_config(owner_mode, vec!["tls/localhost:0"], vec![], certificates).unwrap();
+        let mut config = declaration_config(owner_mode, vec!["tls/localhost:0"], vec![]).unwrap();
         config
             .insert_json5(
                 "access_control",
@@ -292,7 +280,7 @@ async fn declarations_outside_acl_retain_resources() {
                 .to_string(),
             )
             .unwrap();
-        let session = crate::open(config).await.unwrap();
+        let session = crate::api::session::open_tls_session(config).await.unwrap();
         let mut inventories = Vec::new();
         let mut producer = None;
         let mut producer_stdin = None;
@@ -307,8 +295,7 @@ async fn declarations_outside_acl_retain_resources() {
                 .next()
                 .ok_or("no TLS listener port")?;
             let address = format!("tls/localhost:{port}");
-            let producer_config =
-                declaration_config(producer_mode, vec![], vec![&address], certificates)?;
+            let producer_config = declaration_config(producer_mode, vec![], vec![&address])?;
             let mut child = Command::new(env::current_exe()?)
                 .args([
                     "--ignored",

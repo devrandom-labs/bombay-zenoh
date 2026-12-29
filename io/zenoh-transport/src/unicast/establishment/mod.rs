@@ -22,8 +22,9 @@ use sha3::{
     digest::{ExtendableOutput, Update, XofReader},
     Shake128,
 };
+use zenoh_link::{VerifiedLinkIdentity, VerifiedLinkScope};
 use zenoh_protocol::{
-    core::{Field, Resolution, ZenohIdProto},
+    core::{Field, Resolution, WhatAmI, ZenohIdProto},
     transport::TransportSn,
 };
 
@@ -101,6 +102,23 @@ pub trait AcceptFsm {
 /*************************************/
 /*           FUNCTIONS               */
 /*************************************/
+/// Returns whether the peer of a link may take the role `whatami` in the routing graph.
+///
+/// A role is only a claim of the peer, while the scope of its link identity is proven. A peer
+/// without such an identity is left to the other checks of the session.
+fn may_act_as(identity: Option<&VerifiedLinkIdentity>, whatami: WhatAmI) -> bool {
+    identity.is_none_or(|identity| match identity.link_scope {
+        VerifiedLinkScope::ClusterRouter => true,
+        VerifiedLinkScope::ClusterMember => !whatami.is_router(),
+        VerifiedLinkScope::FederatedPointToPoint => whatami.is_client(),
+    })
+}
+
+/// Returns whether `initial_sn` can be encoded with the negotiated resolution.
+fn is_valid_initial_sn(initial_sn: TransportSn, resolution: Resolution) -> bool {
+    initial_sn <= seq_num::get_mask(resolution.get(Field::FrameSN))
+}
+
 pub(super) fn compute_sn(
     zid1: ZenohIdProto,
     zid2: ZenohIdProto,
@@ -115,4 +133,55 @@ pub(super) fn compute_sn(
     let mut array = (0 as TransportSn).to_le_bytes();
     hasher.finalize_xof().read(&mut array);
     TransportSn::from_le_bytes(array) & seq_num::get_mask(resolution.get(Field::FrameSN))
+}
+
+#[cfg(test)]
+mod tests {
+    use zenoh_link::{VerifiedLinkIdentity, VerifiedLinkScope};
+    use zenoh_protocol::core::{Bits, Field, Resolution, WhatAmI};
+
+    use super::{is_valid_initial_sn, may_act_as};
+
+    #[test]
+    fn scope_of_the_identity_limits_the_role_of_the_peer() {
+        let roles = [WhatAmI::Router, WhatAmI::Peer, WhatAmI::Client];
+        for (link_scope, expected) in [
+            (None, [true, true, true]),
+            (Some(VerifiedLinkScope::ClusterRouter), [true, true, true]),
+            (Some(VerifiedLinkScope::ClusterMember), [false, true, true]),
+            (
+                Some(VerifiedLinkScope::FederatedPointToPoint),
+                [false, false, true],
+            ),
+        ] {
+            let identity = link_scope.map(|link_scope| VerifiedLinkIdentity {
+                node_aid: "B_a".into(),
+                runtime_id: "rt".into(),
+                link_scope,
+            });
+            assert_eq!(
+                roles.map(|role| may_act_as(identity.as_ref(), role)),
+                expected,
+                "{link_scope:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn initial_sn_must_fit_the_negotiated_resolution() {
+        for (bits, max) in [
+            (Bits::U8, 0x7f),
+            (Bits::U16, 0x3fff),
+            (Bits::U32, 0x0fff_ffff),
+        ] {
+            let mut resolution = Resolution::default();
+            resolution.set(Field::FrameSN, bits);
+            assert_eq!(
+                [0, 1, max - 1, max, max + 1, u32::MAX]
+                    .map(|initial_sn| is_valid_initial_sn(initial_sn, resolution)),
+                [true, true, true, true, false, false],
+                "{bits:?}"
+            );
+        }
+    }
 }

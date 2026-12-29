@@ -32,7 +32,7 @@ use std::{
 use establishment::ext::auth::ZPublicKey;
 pub use manager::*;
 use zenoh_core::zcondfeat;
-use zenoh_link::Link;
+use zenoh_link::{Link, VerifiedLinkIdentity};
 use zenoh_protocol::{
     core::{Bits, Bound, RegionName, WhatAmI, ZenohIdProto},
     network::NetworkMessageMut,
@@ -40,7 +40,7 @@ use zenoh_protocol::{
 };
 use zenoh_result::{zerror, ZResult};
 
-use self::transport_unicast_inner::TransportUnicastTrait;
+use self::{link::LinkUnicastWithOpenAck, transport_unicast_inner::TransportUnicastTrait};
 use super::{TransportPeer, TransportPeerEventHandler};
 #[cfg(feature = "shared-memory")]
 use crate::common::shm::interop::TransportShmConfig;
@@ -68,6 +68,18 @@ pub(crate) struct TransportConfigUnicast {
     #[cfg(feature = "auth_usrpwd")]
     pub(crate) auth_id: UsrPwdId,
     pub(crate) patch: PatchType,
+    /// What the peer proved on the link that opened the transport. It stays for the lifetime of
+    /// the transport, so that no link of another peer joins, not even while the last one closes.
+    pub(crate) identity: Option<VerifiedLinkIdentity>,
+}
+
+impl TransportConfigUnicast {
+    /// Returns whether every part of `link` proved the identity of this transport.
+    pub(crate) fn admits(&self, link: &LinkUnicastWithOpenAck) -> bool {
+        std::iter::once(&link.link)
+            .chain(&link.associated_link)
+            .all(|link| link.link.get_auth_id().keri_identity() == self.identity.as_ref())
+    }
 }
 
 /// [`TransportUnicast`] is the transport handler returned

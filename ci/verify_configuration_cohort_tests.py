@@ -29,10 +29,11 @@ class ConfigurationCohortEvidence(unittest.TestCase):
 
     def test_actual_successor_closure_and_custody_denials(self):
         kind = ReleaseKind(os.environ.get(
-            "BOMBAY_RELEASE_KIND", "query-slot-and-router-close-successor"))
+            "BOMBAY_RELEASE_KIND", "programmatic-tls-and-link-authorizer-successor"))
         candidates = CONFIGURATION_CANDIDATES
         immutable = {"zenoh-link-commons", "validated_struct", "validated_struct_macros"}
-        if kind in {ReleaseKind.TLS_SECURITY_SUCCESSOR, ReleaseKind.TLS_LISTENER_SUCCESSOR}:
+        if kind in {ReleaseKind.TLS_SECURITY_SUCCESSOR, ReleaseKind.TLS_LISTENER_SUCCESSOR,
+                    ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR}:
             candidates = TLS_SECURITY_CANDIDATES
             immutable = {"zenoh-config", "zenoh-plugin-trait", "validated_struct", "validated_struct_macros"}
         if kind in {ReleaseKind.TLS_INGRESS_SUCCESSOR, ReleaseKind.SESSION_STARTUP_SUCCESSOR}:
@@ -110,6 +111,12 @@ class ConfigurationCohortEvidence(unittest.TestCase):
                 "bombay-zenoh-config": "1.10.7", "bombay-zenoh-plugin-trait": "1.10.7",
                 "bombay-zenoh-link-tls": "1.11.2", "bombay-zenoh-link": "1.11.2",
                 "bombay-zenoh-transport": "1.10.12", "bombay-zenoh": "1.13.1",
+            })
+        if kind is ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR:
+            self.assertEqual({name: archive["version"] for name, archive in ledger.items()}, {
+                "bombay-zenoh-link-commons": "1.10.4", "bombay-zenoh-link-tls": "1.11.3",
+                "bombay-zenoh-link": "1.11.3", "bombay-zenoh-transport": "1.10.13",
+                "bombay-zenoh": "1.14.0",
             })
         contents, checksums = {}, {}
         for owner in EDGES:

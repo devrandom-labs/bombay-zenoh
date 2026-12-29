@@ -31,7 +31,7 @@ use zenoh_result::ZResult;
 mod unicast;
 mod utils;
 pub use unicast::*;
-pub use utils::TlsConfigurator;
+pub use utils::{default_pq_tls13_provider, TlsConfigurator};
 
 // Default MTU (TLS PDU) in bytes.
 // NOTE: Since TLS is a byte-stream oriented transport, theoretically it has

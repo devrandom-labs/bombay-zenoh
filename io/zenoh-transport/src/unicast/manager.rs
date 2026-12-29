@@ -33,6 +33,8 @@ use zenoh_protocol::{
     transport::{close, TransportSn},
 };
 use zenoh_result::{bail, zerror, ZResult};
+use zenoh_runtime::ZRuntime;
+use zenoh_task::TaskController;
 
 use super::{link::LinkUnicastWithOpenAck, transport_unicast_inner::InitTransportResult};
 #[cfg(feature = "transport_auth")]
@@ -431,7 +433,11 @@ impl TransportManager {
                         ),
                         None => tls::LinkManagerUnicastTls::new(sender),
                     };
-                    Arc::new(manager.with_blocking_tasks(self.blocking_tasks.clone()))
+                    let manager = manager.with_blocking_tasks(self.blocking_tasks.clone());
+                    Arc::new(match &self.programmatic_tls {
+                        Some(tls) => manager.with_programmatic_tls(tls.clone()),
+                        None => manager,
+                    })
                 }
                 _ => LinkManagerBuilderUnicast::make(sender, endpoint)?,
             };
@@ -542,6 +548,22 @@ impl TransportManager {
         transport: Arc<dyn TransportUnicastTrait>,
     ) -> InitTransportResult {
         let existing_config = transport.get_config();
+        // The peer only claims its ZID, so it must also prove the identity behind the transport.
+        if !existing_config.admits(&link) {
+            let e = zerror!(
+                "Can not add Link {} with peer {}: its transport carries another KERI identity",
+                link,
+                config.zid,
+            );
+            tracing::warn!("{}", e);
+            let (l, asl) = link.fail();
+            return Err(InitTransportError::Link(Box::new((
+                e.into(),
+                l,
+                asl,
+                close::reason::INVALID,
+            ))));
+        }
         // Verify that fundamental parameters are correct.
         // Ignore the non fundamental parameters like initial SN.
         if *existing_config != config {
@@ -569,6 +591,7 @@ impl TransportManager {
 
         // complete establish procedure
         let c_link = ack.link();
+        let mut rollback = SetupRollback::new(self, &transport, Some(c_link.clone()));
         ack.send_open_ack().await.map_err(|e| {
             InitTransportError::Transport((e, transport.clone(), close::reason::GENERIC))
         })?;
@@ -583,6 +606,7 @@ impl TransportManager {
             })?;
 
         start_rx();
+        rollback.disarm();
 
         drop(add_link_guard);
 
@@ -752,6 +776,8 @@ impl TransportManager {
             match t.add_link(link, other_initial_sn, other_lease).await {
                 Ok(val) => val,
                 Err(e) => {
+                    // Closing the transport takes the same lock.
+                    drop(guard);
                     let _ = t.close(e.3).await;
                     return Err(InitTransportError::Link(Box::new(e)));
                 }
@@ -774,6 +800,7 @@ impl TransportManager {
 
         // Add the transport transport to the list of active transports
         guard.insert(config.zid, t.clone());
+        let mut rollback = SetupRollback::new(self, &t, None);
         drop(guard);
 
         start_tx();
@@ -791,6 +818,7 @@ impl TransportManager {
         );
 
         start_rx();
+        rollback.disarm();
 
         drop(add_link_guard);
 
@@ -894,11 +922,41 @@ impl TransportManager {
             .await
     }
 
+    /// Checks that a peer authenticates itself at `endpoint`, without opening a transport.
+    pub async fn probe_unicast(&self, endpoint: EndPoint) -> ZResult<()> {
+        let (manager, endpoint) = self.prepare_link_unicast(endpoint).await?;
+        tokio::time::timeout(self.config.unicast.open_timeout, async {
+            manager.new_link(endpoint).await?.close().await
+        })
+        .await
+        .map_err(|e| zerror!("{e}"))?
+    }
+
     async fn open_transport_unicast_inner(
         &self,
-        mut endpoint: EndPoint,
+        endpoint: EndPoint,
         expected_zid: Option<&ZenohIdProto>,
     ) -> ZResult<TransportUnicast> {
+        let (manager, endpoint) = self.prepare_link_unicast(endpoint).await?;
+
+        // Open the link
+        tokio::time::timeout(self.config.unicast.open_timeout, async {
+            match manager.new_link(endpoint.clone()).await {
+                Ok(link) => {
+                    super::establishment::open::open_link(endpoint, link, self, expected_zid).await
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .await
+        .map_err(|e| zerror!("{e}"))?
+    }
+
+    /// Returns the link manager of `endpoint`, and `endpoint` with its complete configuration.
+    async fn prepare_link_unicast(
+        &self,
+        mut endpoint: EndPoint,
+    ) -> ZResult<(LinkManagerUnicast, EndPoint)> {
         if self
             .locator_inspector
             .is_multicast(&endpoint.to_locator())
@@ -929,17 +987,7 @@ impl TransportManager {
             )?;
         };
 
-        // Open the link
-        tokio::time::timeout(self.config.unicast.open_timeout, async {
-            match manager.new_link(endpoint.clone()).await {
-                Ok(link) => {
-                    super::establishment::open::open_link(endpoint, link, self, expected_zid).await
-                }
-                Err(e) => Err(e),
-            }
-        })
-        .await
-        .map_err(|e| zerror!("{e}"))?
+        Ok((manager, endpoint))
     }
 
     pub async fn get_transport_unicast(&self, peer: &ZenohIdProto) -> Option<TransportUnicast> {
@@ -965,15 +1013,19 @@ impl TransportManager {
             .collect()
     }
 
-    pub(super) async fn del_transport_unicast(&self, peer: &ZenohIdProto) -> ZResult<()> {
-        zasynclock!(self.state.unicast.transports)
-            .remove(peer)
-            .ok_or_else(|| {
-                let e = zerror!("Can not delete the transport of peer: {}", peer);
-                tracing::trace!("{}", e);
-                e
-            })?;
-        Ok(())
+    /// Forgets the transport that owns `config`, unless its peer already has another one.
+    pub(super) async fn del_transport_unicast(&self, config: &TransportConfigUnicast) {
+        let mut transports = zasynclock!(self.state.unicast.transports);
+        // Each transport keeps its configuration in one place for as long as it lives, so the
+        // address tells it apart from a later transport of the same peer.
+        let is_registered = transports
+            .get(&config.zid)
+            .is_some_and(|registered| std::ptr::eq(registered.get_config(), config));
+        if is_registered {
+            transports.remove(&config.zid);
+        } else {
+            tracing::trace!("The transport of peer {} is already deleted", config.zid);
+        }
     }
 
     pub(crate) async fn handle_new_link_unicast(&self, link: LinkUnicast) {
@@ -1011,6 +1063,48 @@ impl TransportManager {
                 }
                 incoming_counter.fetch_sub(1, SeqCst);
             });
+    }
+}
+
+/// Undoes the setup of a link that did not start to receive, for instance because the deadline of
+/// the handshake expired. Without it the peer would keep a transport that never reads.
+struct SetupRollback {
+    tasks: TaskController,
+    pending: Option<(Arc<dyn TransportUnicastTrait>, Option<Link>)>,
+}
+
+impl SetupRollback {
+    /// Closes only `link` if there is one, otherwise the whole transport.
+    fn new(
+        manager: &TransportManager,
+        transport: &Arc<dyn TransportUnicastTrait>,
+        link: Option<Link>,
+    ) -> Self {
+        Self {
+            tasks: manager.task_controller.clone(),
+            pending: Some((Arc::clone(transport), link)),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pending = None;
+    }
+}
+
+impl Drop for SetupRollback {
+    fn drop(&mut self) {
+        let Some((transport, link)) = self.pending.take() else {
+            return;
+        };
+        self.tasks.spawn_with_rt(ZRuntime::Net, async move {
+            let undone = match link {
+                Some(link) => transport.close_link(link).await,
+                None => transport.close(close::reason::GENERIC).await,
+            };
+            if let Err(e) = undone {
+                tracing::debug!("The incomplete transport setup was already undone: {e}");
+            }
+        });
     }
 }
 

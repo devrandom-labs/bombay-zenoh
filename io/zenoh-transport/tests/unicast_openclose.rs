@@ -11,11 +11,15 @@
 // Contributors:
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
+#[path = "fixtures/managers.rs"]
+mod managers;
+
 use std::{convert::TryFrom, sync::Arc, time::Duration};
 
+use managers::manager_builder;
 use zenoh_core::ztimeout;
 use zenoh_link::EndPoint;
-#[cfg(any(feature = "transport_tls", feature = "transport_quic"))]
+#[cfg(feature = "transport_quic")]
 use zenoh_link_commons::tls::config::{
     TLS_LISTEN_CERTIFICATE_RAW, TLS_LISTEN_PRIVATE_KEY_RAW, TLS_USE_PUBLIC_PKI,
 };
@@ -24,6 +28,8 @@ use zenoh_result::ZResult;
 use zenoh_test::get_free_tcp_port;
 #[cfg(any(feature = "transport_udp", feature = "transport_quic"))]
 use zenoh_test::get_free_udp_port;
+#[cfg(feature = "transport_tls")]
+use zenoh_test_tls::cluster_member;
 use zenoh_transport::{
     multicast::TransportMulticast,
     unicast::{test_helpers::make_transport_manager_builder, TransportUnicast},
@@ -116,7 +122,7 @@ async fn openclose_transport(
         lowlatency_transport,
     )
     .max_sessions(1);
-    let router_manager = TransportManager::builder()
+    let router_manager = manager_builder("B_router")
         .whatami(WhatAmI::Router)
         .zid(router_id)
         .unicast(unicast)
@@ -134,7 +140,7 @@ async fn openclose_transport(
         lowlatency_transport,
     )
     .max_sessions(1);
-    let client01_manager = TransportManager::builder()
+    let client01_manager = manager_builder("B_client01")
         .whatami(WhatAmI::Client)
         .zid(client01_id)
         .unicast(unicast)
@@ -148,7 +154,7 @@ async fn openclose_transport(
         lowlatency_transport,
     )
     .max_sessions(1);
-    let client02_manager = TransportManager::builder()
+    let client02_manager = manager_builder("B_client02")
         .whatami(WhatAmI::Client)
         .zid(client02_id)
         .unicast(unicast)
@@ -491,7 +497,7 @@ async fn openclose_transport_expect_open_failure(
         lowlatency_transport,
     )
     .max_sessions(1);
-    let router_manager = TransportManager::builder()
+    let router_manager = manager_builder("B_router")
         .whatami(WhatAmI::Router)
         .zid(router_id)
         .unicast(unicast)
@@ -505,7 +511,7 @@ async fn openclose_transport_expect_open_failure(
         lowlatency_transport,
     )
     .max_sessions(1);
-    let client01_manager = TransportManager::builder()
+    let client01_manager = manager_builder("B_client01")
         .whatami(WhatAmI::Client)
         .zid(client01_id)
         .unicast(unicast)
@@ -561,7 +567,7 @@ async fn openclose_lowlatency_transport(endpoint: &EndPoint) {
     openclose_transport(endpoint, endpoint, true).await
 }
 
-#[cfg(any(feature = "transport_tls", feature = "transport_quic"))]
+#[cfg(feature = "transport_quic")]
 async fn openclose_universal_transport_tls(
     endpoint: EndPoint,
     with_certificate_common_name: bool,
@@ -577,7 +583,7 @@ async fn openclose_universal_transport_tls(
     openclose_transport(&listen, &connect, false).await;
 }
 
-#[cfg(any(feature = "transport_tls", feature = "transport_quic"))]
+#[cfg(feature = "transport_quic")]
 fn tls_endpoints(
     mut endpoint: EndPoint,
     with_certificate_common_name: bool,
@@ -739,37 +745,66 @@ async fn openclose_unix_only() {
 #[cfg(feature = "transport_tls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn openclose_tls_only() {
+    zenoh_util::init_log_from_env_or("error");
     let endpoint: EndPoint = format!("tls/localhost:{}", get_free_tcp_port())
         .parse()
         .unwrap();
-    openclose_universal_transport_tls(endpoint, false, false, true).await;
+    openclose_transport(&endpoint, &endpoint, false).await;
 }
 
 #[cfg(feature = "transport_tls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn openclose_tls_only_with_no_public_pki() {
-    let endpoint: EndPoint = format!("tls/localhost:{}", get_free_tcp_port())
-        .parse()
+async fn tls_endpoints_need_programmatic_tls() {
+    const MISSING: &str = "Bombay TLS links require programmatic KERI TLS 1.3 configuration";
+    let manager = TransportManager::builder()
+        .build_test(Arc::new(SHClientOpenClose::new()))
         .unwrap();
-    openclose_universal_transport_tls(endpoint, false, false, false).await;
+    let endpoint: EndPoint = "tls/127.0.0.1:0".parse().unwrap();
+
+    let listening = ztimeout!(manager.add_listener(endpoint.clone())).unwrap_err();
+    let dialing = ztimeout!(manager.open_transport_unicast(endpoint)).unwrap_err();
+
+    assert!(listening.to_string().starts_with(MISSING), "{listening}");
+    assert!(dialing.to_string().starts_with(MISSING), "{dialing}");
+    ztimeout!(manager.close());
 }
 
+/// An outbound link is not limited in number, so a second listener that claims the ZID of an
+/// established peer must not join that peer's transport under another KERI identity.
 #[cfg(feature = "transport_tls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn openclose_tls_only_with_mtls() {
-    let endpoint: EndPoint = format!("tls/localhost:{}", get_free_tcp_port())
-        .parse()
+async fn transport_refuses_a_link_of_another_identity() {
+    let shared_id = ZenohIdProto::try_from([1]).unwrap();
+    let listener = |node_aid| {
+        manager_builder(node_aid)
+            .whatami(WhatAmI::Router)
+            .zid(shared_id)
+            .build_test(Arc::new(SHRouterOpenClose))
+            .unwrap()
+    };
+    let genuine = listener("B_genuine");
+    let impostor = listener("B_impostor");
+    let client = manager_builder("B_client")
+        .whatami(WhatAmI::Client)
+        .build_test(Arc::new(SHClientOpenClose::new()))
         .unwrap();
-    openclose_universal_transport_tls(endpoint, false, true, true).await;
-}
+    let endpoint: EndPoint = "tls/127.0.0.1:0".parse().unwrap();
+    let genuine_locator = ztimeout!(genuine.add_listener(endpoint.clone())).unwrap();
+    let impostor_locator = ztimeout!(impostor.add_listener(endpoint)).unwrap();
 
-#[cfg(feature = "transport_tls")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn openclose_tls_only_with_mtls_and_no_public_pki() {
-    let endpoint: EndPoint = format!("tls/localhost:{}", get_free_tcp_port())
-        .parse()
-        .unwrap();
-    openclose_universal_transport_tls(endpoint, false, true, false).await;
+    let transport = ztimeout!(client.open_transport_unicast(genuine_locator.into())).unwrap();
+    let refused = ztimeout!(client.open_transport_unicast(impostor_locator.into())).unwrap_err();
+
+    assert!(
+        refused.to_string().contains("another KERI identity"),
+        "{refused}"
+    );
+    let auth_ids = transport.get_auth_ids().unwrap();
+    assert_eq!(auth_ids.link_auth_ids().len(), 1);
+    assert_eq!(auth_ids.keri_identity(), Some(&cluster_member("B_genuine")));
+    ztimeout!(client.close());
+    ztimeout!(genuine.close());
+    ztimeout!(impostor.close());
 }
 
 #[cfg(feature = "transport_tls")]
@@ -777,7 +812,7 @@ async fn openclose_tls_only_with_mtls_and_no_public_pki() {
 async fn close_releases_listener_and_retires_an_admitted_peer_after_waiter_drop() {
     let (admitted, admitting) = flume::bounded(1);
     let (release, released) = flume::bounded(1);
-    let server = TransportManager::builder()
+    let server = manager_builder("B_server")
         .bound_callback(move |peer| {
             // Hold the local decision after mutual TLS and before OpenAck.
             let address = peer.links[0]
@@ -791,11 +826,11 @@ async fn close_releases_listener_and_retires_an_admitted_peer_after_waiter_drop(
         })
         .build_test(Arc::new(SHRouterOpenClose))
         .unwrap();
-    let client = TransportManager::builder()
+    let client = manager_builder("B_client")
         .build_test(Arc::new(SHClientOpenClose::new()))
         .unwrap();
-    let (listen, mut connect) =
-        tls_endpoints("tls/localhost:0".parse().unwrap(), false, true, false);
+    let listen: EndPoint = "tls/localhost:0".parse().unwrap();
+    let mut connect = listen.clone();
     let locator = server.add_listener(listen).await.unwrap();
     connect
         .address_mut()
@@ -851,42 +886,6 @@ async fn close_releases_listener_and_retires_an_admitted_peer_after_waiter_drop(
     .expect("the original close retires the admitted peer after its waiter is gone");
     drop(rebound);
     client.close().await;
-}
-
-#[cfg(feature = "transport_tls")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn openclose_tls_only_with_no_common_name() {
-    let endpoint: EndPoint = format!("tls/localhost:{}", get_free_tcp_port())
-        .parse()
-        .unwrap();
-    openclose_universal_transport_tls(endpoint, true, false, true).await;
-}
-
-#[cfg(feature = "transport_tls")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn openclose_tls_only_with_no_common_name_and_no_public_pki() {
-    let endpoint: EndPoint = format!("tls/localhost:{}", get_free_tcp_port())
-        .parse()
-        .unwrap();
-    openclose_universal_transport_tls(endpoint, true, false, false).await;
-}
-
-#[cfg(feature = "transport_tls")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn openclose_tls_only_with_mtls_and_no_common_name() {
-    let endpoint: EndPoint = format!("tls/localhost:{}", get_free_tcp_port())
-        .parse()
-        .unwrap();
-    openclose_universal_transport_tls(endpoint, true, true, true).await;
-}
-
-#[cfg(feature = "transport_tls")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn openclose_tls_only_with_mtls_and_no_common_name_and_no_public_pki() {
-    let endpoint: EndPoint = format!("tls/localhost:{}", get_free_tcp_port())
-        .parse()
-        .unwrap();
-    openclose_universal_transport_tls(endpoint, true, true, false).await;
 }
 
 #[cfg(feature = "transport_quic")]
@@ -959,35 +958,6 @@ async fn openclose_quic_only_with_mtls_and_no_common_name_and_no_public_pki() {
         .parse()
         .unwrap();
     openclose_universal_transport_tls(endpoint, true, true, false).await;
-}
-
-#[cfg(feature = "transport_tls")]
-#[should_panic(expected = "assertion failed: open_res.is_ok()")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn openclose_tls_only_with_no_public_pki_and_no_ca() {
-    zenoh_util::init_log_from_env_or("error");
-
-    let (_, cert, key) = get_tls_certs();
-    let port = get_free_tcp_port();
-    let mut listen_endpoint: EndPoint = format!("tls/localhost:{port}").parse().unwrap();
-    listen_endpoint
-        .config_mut()
-        .extend_from_iter(
-            [
-                (TLS_LISTEN_PRIVATE_KEY_RAW, key),
-                (TLS_LISTEN_CERTIFICATE_RAW, cert),
-            ]
-            .into_iter(),
-        )
-        .unwrap();
-
-    let mut connect_endpoint: EndPoint = format!("tls/localhost:{port}").parse().unwrap();
-    connect_endpoint
-        .config_mut()
-        .extend_from_iter([(TLS_USE_PUBLIC_PKI, "false")].into_iter())
-        .unwrap();
-
-    openclose_transport(&listen_endpoint, &connect_endpoint, false).await;
 }
 
 #[cfg(feature = "transport_quic")]
@@ -1178,26 +1148,11 @@ async fn openclose_quic_only_listen_with_interface_restriction() {
 #[should_panic(expected = "Elapsed")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn openclose_tls_only_connect_with_interface_restriction() {
-    use zenoh_link_commons::tls::config::*;
-
     zenoh_util::init_log_from_env_or("error");
     let addrs = get_ipv4_ipaddrs(None, true);
     let port = get_free_tcp_port();
-    let (ca, cert, key) = get_tls_certs();
 
-    let mut listen_endpoint: EndPoint = format!("tls/{}:{}", addrs[0], port).parse().unwrap();
-    listen_endpoint
-        .config_mut()
-        .extend_from_iter(
-            [
-                (TLS_ROOT_CA_CERTIFICATE_RAW, ca),
-                (TLS_LISTEN_PRIVATE_KEY_RAW, key),
-                (TLS_LISTEN_CERTIFICATE_RAW, cert),
-            ]
-            .iter()
-            .copied(),
-        )
-        .unwrap();
+    let listen_endpoint: EndPoint = format!("tls/{}:{}", addrs[0], port).parse().unwrap();
 
     let connect_endpoint: EndPoint = format!("tls/{}:{}#iface=lo", addrs[0], port)
         .parse()
@@ -1212,27 +1167,12 @@ async fn openclose_tls_only_connect_with_interface_restriction() {
 #[should_panic(expected = "assertion failed: open_res.is_ok()")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn openclose_tls_only_listen_with_interface_restriction() {
-    use zenoh_link_commons::tls::config::*;
-
     zenoh_util::init_log_from_env_or("error");
     let addrs = get_ipv4_ipaddrs(None, true);
     let port = get_free_tcp_port();
-    let (ca, cert, key) = get_tls_certs();
 
-    let mut listen_endpoint: EndPoint = format!("tls/{}:{}#iface=lo", addrs[0], port)
+    let listen_endpoint: EndPoint = format!("tls/{}:{}#iface=lo", addrs[0], port)
         .parse()
-        .unwrap();
-    listen_endpoint
-        .config_mut()
-        .extend_from_iter(
-            [
-                (TLS_ROOT_CA_CERTIFICATE_RAW, ca),
-                (TLS_LISTEN_PRIVATE_KEY_RAW, key),
-                (TLS_LISTEN_CERTIFICATE_RAW, cert),
-            ]
-            .iter()
-            .copied(),
-        )
         .unwrap();
 
     let connect_endpoint: EndPoint = format!("tls/{}:{}", addrs[0], port).parse().unwrap();
@@ -1241,6 +1181,7 @@ async fn openclose_tls_only_listen_with_interface_restriction() {
     openclose_transport(&listen_endpoint, &connect_endpoint, false).await;
 }
 
+#[cfg(feature = "transport_quic")]
 fn get_tls_certs() -> (&'static str, &'static str, &'static str) {
     // NOTE: this an auto-generated pair of certificate and key.
     //       The target domain is localhost, so it has no real
@@ -1320,7 +1261,7 @@ R+IdLiXcyIkg0m9N8I17p0ljCSkbrgGMD3bbePRTfg==
     (ca, cert, key)
 }
 
-#[cfg(any(feature = "transport_tls", feature = "transport_quic"))]
+#[cfg(feature = "transport_quic")]
 const fn get_tls_certs_without_common_name() -> (&'static str, &'static str, &'static str) {
     // NOTE: this an auto-generated pair of certificate and key.
     //       The target domain is localhost, so it has no real
@@ -1395,13 +1336,13 @@ async fn close_joins_link_notification_after_open_deadline() {
         }
     }
 
-    let server = TransportManager::builder()
+    let server = manager_builder("B_server")
         .build_test(Arc::new(SHRouterOpenClose))
         .unwrap();
     let (entered, arrival) = flume::bounded(1);
     let (release, released) = flume::bounded(1);
     let (retired, retirement) = flume::bounded(1);
-    let client = TransportManager::builder()
+    let client = manager_builder("B_client")
         .unicast(TransportManager::config_unicast().open_timeout(Duration::from_secs(2)))
         .build_test(Arc::new(SHClientOpenClose {
             callback: Arc::new(HeldLink {
@@ -1411,8 +1352,8 @@ async fn close_joins_link_notification_after_open_deadline() {
             }),
         }))
         .unwrap();
-    let (listen, mut connect) =
-        tls_endpoints("tls/localhost:0".parse().unwrap(), false, true, false);
+    let listen: EndPoint = "tls/localhost:0".parse().unwrap();
+    let mut connect = listen.clone();
     let locator = ztimeout!(server.add_listener(listen)).unwrap();
     connect
         .address_mut()

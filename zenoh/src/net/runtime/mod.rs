@@ -58,6 +58,8 @@ use zenoh_keyexpr::OwnedNonWildKeyExpr;
 #[cfg(feature = "unstable")]
 use zenoh_keyexpr::{keyexpr, OwnedKeyExpr};
 use zenoh_link::EndPoint;
+#[cfg(feature = "transport_tls")]
+use zenoh_link::ProgrammaticTlsConfig;
 use zenoh_plugin_trait::{PluginStartArgs, StructVersion};
 use zenoh_protocol::{
     core::{Locator, Region, WhatAmI, ZenohIdProto},
@@ -103,6 +105,7 @@ use crate::{
         config::{Config, Notifier},
         info::{Link, Transport},
     },
+    link::LinkFrameAuthorizer,
     net::routing::{
         gateway::GatewayBuilder,
         hat::{self, HatTrait},
@@ -192,6 +195,11 @@ pub(crate) struct RuntimeState {
     plugins_manager: Mutex<PluginsManager>,
     start_conditions: Arc<StartConditions>,
     pending_connections: std::sync::Mutex<HashSet<ZenohIdProto>>,
+    /// Stops the task that reconnects a client, of which at most one may run.
+    client_reconnect: std::sync::Mutex<CancellationToken>,
+    /// Held while the live links are moved to other endpoints.
+    #[cfg(feature = "unstable")]
+    endpoint_switch: tokio::sync::Mutex<()>,
     namespace: Option<OwnedNonWildKeyExpr>,
     #[cfg(feature = "stats")]
     stats: zenoh_stats::StatsRegistry,
@@ -639,6 +647,9 @@ impl WeakRuntime {
 
 pub struct RuntimeBuilder {
     config: zenoh_config::ExpandedConfig,
+    #[cfg(feature = "transport_tls")]
+    programmatic_tls: Option<ProgrammaticTlsConfig>,
+    link_authorizer: Option<Arc<dyn LinkFrameAuthorizer>>,
     #[cfg(feature = "plugins")]
     plugins_manager: Option<PluginsManager>,
     #[cfg(feature = "shared-memory")]
@@ -655,6 +666,12 @@ impl fmt::Debug for RuntimeBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("RuntimeBuilder");
         debug.field("config", &self.config);
+        #[cfg(feature = "transport_tls")]
+        debug.field("programmatic_tls", &self.programmatic_tls);
+        debug.field(
+            "link_authorizer",
+            &self.link_authorizer.as_ref().map(|_| ".."),
+        );
         #[cfg(feature = "plugins")]
         debug.field(
             "plugins_manager",
@@ -684,6 +701,9 @@ impl RuntimeBuilder {
         RUNTIME_CONSTRUCTION_ENTRIES.with(|entries| entries.set(entries.get() + 1));
         Self {
             config: config.0.expanded(),
+            #[cfg(feature = "transport_tls")]
+            programmatic_tls: None,
+            link_authorizer: None,
             #[cfg(feature = "plugins")]
             plugins_manager: None,
             #[cfg(feature = "shared-memory")]
@@ -695,6 +715,20 @@ impl RuntimeBuilder {
             #[cfg(test)]
             disable_async_tree_computation: false,
         }
+    }
+
+    #[cfg(feature = "transport_tls")]
+    pub fn programmatic_tls(mut self, programmatic_tls: Option<ProgrammaticTlsConfig>) -> Self {
+        self.programmatic_tls = programmatic_tls;
+        self
+    }
+
+    pub fn link_authorizer(
+        mut self,
+        link_authorizer: Option<Arc<dyn LinkFrameAuthorizer>>,
+    ) -> Self {
+        self.link_authorizer = link_authorizer;
+        self
     }
 
     #[cfg(all(feature = "plugins", feature = "internal"))]
@@ -732,6 +766,9 @@ impl RuntimeBuilder {
     pub async fn build(self) -> ZResult<Runtime> {
         let RuntimeBuilder {
             config,
+            #[cfg(feature = "transport_tls")]
+            programmatic_tls,
+            link_authorizer,
             #[cfg(feature = "plugins")]
             mut plugins_manager,
             #[cfg(feature = "shared-memory")]
@@ -756,7 +793,7 @@ impl RuntimeBuilder {
         let hlc = (*unwrap_or_default!(config.timestamping().enabled().get(whatami)))
             .then(|| Arc::new(HLCBuilder::new().with_id(uhlc::ID::from(&zid)).build()));
 
-        let mut gateway_builder = GatewayBuilder::new(&config);
+        let mut gateway_builder = GatewayBuilder::new(&config).link_authorizer(link_authorizer);
 
         if let Some(hlc) = hlc.as_ref().cloned() {
             gateway_builder = gateway_builder.hlc(hlc.clone());
@@ -790,6 +827,10 @@ impl RuntimeBuilder {
                 let config = config.clone();
                 move |p| region::compute_transient_bound_of(&p, &config)
             });
+
+        #[cfg(feature = "transport_tls")]
+        let transport_manager_builder =
+            transport_manager_builder.programmatic_tls(programmatic_tls);
 
         #[cfg(feature = "shared-memory")]
         let transport_manager_builder =
@@ -836,6 +877,9 @@ impl RuntimeBuilder {
                 plugins_manager: Mutex::new(plugins_manager),
                 start_conditions: Arc::new(StartConditions::default()),
                 pending_connections: std::sync::Mutex::new(HashSet::new()),
+                client_reconnect: std::sync::Mutex::new(CancellationToken::new()),
+                #[cfg(feature = "unstable")]
+                endpoint_switch: tokio::sync::Mutex::new(()),
                 namespace,
                 #[cfg(feature = "stats")]
                 stats,

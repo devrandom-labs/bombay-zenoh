@@ -23,7 +23,7 @@ name = "bombay-zenoh"
 readme = "README.md"
 repository = { workspace = true }
 rust-version = "1.88.0"
-version = "1.13.1"
+version = "1.14.0"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [badges]
@@ -84,14 +84,18 @@ zenoh-util = { workspace = true }
 [dev-dependencies]
 libc = { workspace = true }
 predicates = { workspace = true }
+rcgen = { workspace = true }
 regex = { workspace = true }
+rustls = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true }
 tracing-capture = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-tunnel = { workspace = true }
+x509-parser = { workspace = true }
 zenoh-protocol = { workspace = true, features = ["test"] }
 zenoh-test = { workspace = true, features = ["internal", "unstable"] }
+zenoh-test-tls = { workspace = true }
 
 [build-dependencies]
 rustc_version = { workspace = true }

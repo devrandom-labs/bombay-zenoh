@@ -31,7 +31,6 @@ use deliveries::Deliveries;
 use std::{
     collections::HashSet,
     future::{poll_fn, Future},
-    path::Path,
     pin::pin,
     sync::{atomic::Ordering, Arc},
     task::Poll,
@@ -52,6 +51,8 @@ use zenoh_protocol::{
 use zenoh_result::ZResult;
 #[cfg(target_family = "unix")]
 use zenoh_runtime::ZRuntime;
+#[cfg(target_family = "unix")]
+use zenoh_test_tls::{cluster_member, open_tls};
 
 #[test]
 fn maximum_accepted_link_capacity_is_rejected_before_runtime() {
@@ -105,17 +106,11 @@ const QUEUE_TRACE_WAIT: Duration = Duration::from_secs(40);
 const QUEUE_ACCEPT_WAIT: Duration = Duration::from_secs(90);
 
 #[cfg(target_family = "unix")]
+const NODE: &str = "B_node";
+
+#[cfg(target_family = "unix")]
 fn tls_endpoint() -> EndPoint {
-    let certificates = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../zenoh-links/zenoh-link-tls/tests/fixtures/tls-ownership");
-    let ca = certificates.join("root-ca.pem");
-    let certificate = certificates.join("localhost-certificate.pem");
-    let key = certificates.join("localhost-private-key.pem");
-    let configuration = format!(
-        "root_ca_certificate_file={};listen_certificate_file={};listen_private_key_file={};connect_certificate_file={};connect_private_key_file={};enable_mtls=true;verify_name_on_connect=true;use_public_pki=false;close_link_on_expiration=false",
-        ca.display(), certificate.display(), key.display(), certificate.display(), key.display()
-    );
-    let mut endpoint = EndPoint::new("tls", "localhost:0", "", configuration).unwrap();
+    let mut endpoint = EndPoint::new("tls", "localhost:0", "", "").unwrap();
     endpoint
         .config_mut()
         .extend_from_iter([(TCP_SO_SND_BUF, "4096")].into_iter())
@@ -147,6 +142,7 @@ async fn observe_accepted_queue(listener_role: WhatAmI, caller_role: WhatAmI) {
         let fresh_id = ZenohIdProto::try_from([3]).unwrap();
         let received = Arc::new(Deliveries::default());
         let listener = TransportManager::builder()
+            .programmatic_tls(Some(open_tls(NODE)))
             .zid(listener_id)
             .whatami(listener_role)
             .unicast(
@@ -158,11 +154,13 @@ async fn observe_accepted_queue(listener_role: WhatAmI, caller_role: WhatAmI) {
             .build_test(received.clone())
             .unwrap();
         let live = TransportManager::builder()
+            .programmatic_tls(Some(open_tls(NODE)))
             .zid(live_id)
             .whatami(caller_role)
             .build_test(Arc::new(DummyTransportEventHandler))
             .unwrap();
         let fresh = TransportManager::builder()
+            .programmatic_tls(Some(open_tls(NODE)))
             .zid(fresh_id)
             .whatami(caller_role)
             .build_test(Arc::new(DummyTransportEventHandler))
@@ -191,7 +189,8 @@ async fn observe_accepted_queue(listener_role: WhatAmI, caller_role: WhatAmI) {
             }
         })
         .await;
-        let outgoing = LinkManagerUnicastTls::new(listener.new_unicast_link_sender.clone());
+        let outgoing = LinkManagerUnicastTls::new(listener.new_unicast_link_sender.clone())
+            .with_programmatic_tls(open_tls(NODE));
         let genuine = timeout(QUEUE_IO_WAIT, outgoing.new_link(endpoint.clone()))
             .await
             .unwrap()
@@ -204,7 +203,8 @@ async fn observe_accepted_queue(listener_role: WhatAmI, caller_role: WhatAmI) {
         })
         .await;
         let (control_publication, control_receiving) = flume::unbounded();
-        let control_listener = LinkManagerUnicastTls::new(control_publication);
+        let control_listener =
+            LinkManagerUnicastTls::new(control_publication).with_programmatic_tls(open_tls(NODE));
         let control_bound = timeout(
             QUEUE_IO_WAIT,
             control_listener.new_listener(supplied.clone()),
@@ -530,11 +530,11 @@ async fn observe_accepted_queue(listener_role: WhatAmI, caller_role: WhatAmI) {
         assert_eq!(control_description.1, control_peer_description.0);
         assert_eq!(
             control_description.2,
-            LinkAuthId::Tls(Some("localhost".to_owned()))
+            LinkAuthId::KeriTls(cluster_member(NODE))
         );
         assert_eq!(
             control_peer_description.2,
-            LinkAuthId::Tls(Some("localhost".to_owned()))
+            LinkAuthId::KeriTls(cluster_member(NODE))
         );
         assert!(matches!(&control_eof, Ok(Ok(0))));
         assert!(matches!(&first_eof, Ok(Ok(0))));
@@ -615,11 +615,13 @@ fn zero_pending_rejects_router_client_transport_without_admission() {
 async fn observe_zero_pending(listener_role: WhatAmI, caller_role: WhatAmI) {
     timeout(QUEUE_TRACE_WAIT, async {
         let listener = TransportManager::builder()
+            .programmatic_tls(Some(open_tls(NODE)))
             .whatami(listener_role)
             .unicast(TransportManager::config_unicast().accept_pending(0))
             .build_test(Arc::new(DummyTransportEventHandler))
             .unwrap();
         let caller = TransportManager::builder()
+            .programmatic_tls(Some(open_tls(NODE)))
             .whatami(caller_role)
             .build_test(Arc::new(DummyTransportEventHandler))
             .unwrap();
@@ -635,7 +637,8 @@ async fn observe_zero_pending(listener_role: WhatAmI, caller_role: WhatAmI) {
             supplied.config(),
         )
         .unwrap();
-        let outgoing = LinkManagerUnicastTls::new(listener.new_unicast_link_sender.clone());
+        let outgoing = LinkManagerUnicastTls::new(listener.new_unicast_link_sender.clone())
+            .with_programmatic_tls(open_tls(NODE));
         let tls_probe = timeout(QUEUE_IO_WAIT, outgoing.new_link(endpoint.clone())).await;
         let mut end = [0_u8; 1];
         let mut tls_eof = None;
@@ -676,10 +679,7 @@ async fn observe_zero_pending(listener_role: WhatAmI, caller_role: WhatAmI) {
             assert!(listeners.is_empty());
             assert!(transports.is_empty());
         }
-        assert_eq!(
-            tls_auth,
-            Some(LinkAuthId::Tls(Some("localhost".to_owned())))
-        );
+        assert_eq!(tls_auth, Some(LinkAuthId::KeriTls(cluster_member(NODE))));
         assert!(matches!(&tls_eof, Some(Ok(Ok(0)))));
         assert!(matches!(&tls_close, Some(Ok(Ok(())))));
         assert_eq!(incoming, 0);

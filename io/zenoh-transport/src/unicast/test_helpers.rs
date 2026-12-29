@@ -85,7 +85,7 @@ impl TransportUnicastTrait for MockTransportUnicastInner {
     }
 
     fn get_auth_ids(&self) -> TransportAuthId {
-        unimplemented!("MockTransportUnicastInner::get_auth_ids")
+        TransportAuthId::new(self.zid)
     }
 
     #[cfg(feature = "shared-memory")]

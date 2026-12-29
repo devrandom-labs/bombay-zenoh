@@ -33,22 +33,37 @@ directly connected peer without closing its transport. The release pairs the SDK
 with Config and plugin trait `1.10.6`, TLS link and link `1.11.1`, and transport
 `1.10.11`.
 
-Candidate SDK `1.13.1` returns the `queries_max_retained` capacity of an ended
+Published SDK `1.13.1` returns the `queries_max_retained` capacity of an ended
 query without waiting for its timeout task, and a link that closes during or after
 `Session` shutdown no longer panics in the released routing tables. The public API
 is unchanged. The release pairs the SDK with Config and plugin trait `1.10.7`, TLS
 link and link `1.11.2`, and transport `1.10.12`.
 
+Candidate SDK `1.14.0` replaces PEM credentials and certificate authority roots
+with per-session programmatic TLS 1.3 (`OpenBuilder::with_programmatic_tls`) and
+inbound link frame authorization (`OpenBuilder::with_link_authorizer` and
+`BombayLinkAuthorizer`) over each peer's `VerifiedLinkIdentity`, and adds
+`Session::bound_locators`. The release pairs the SDK with link commons `1.10.4`,
+TLS link and link `1.11.3`, and transport `1.10.13`; Config and plugin trait stay
+at `1.10.7`.
+
 The existing `internal`, `internal_config`, `unstable` and `test` flags are
 retained maintainer interfaces. Cargo consumers can enable them, but they are
 unsupported for ordinary Bombay applications.
 
-The corrected outgoing TLS client supports explicit deployment-root-only trust
-selection. Bombay's approved deployment requires mutual TLS, configured deployment
-roots with public-root fallback disabled, and explicit TLS connection/listen
-addresses with multicast and gossip discovery disabled. Enabling the transport
-feature alone does not configure those deployment requirements. Actor admission
-and identity policies belong to the Bombay integration.
+TLS links trust no certificate authority and load no PEM file. The session owner
+passes a `zenoh::link::ProgrammaticTlsConfig` to `with_programmatic_tls`: the rustls
+configuration of each side, and the function that turns a peer's certificates into a
+`VerifiedLinkIdentity`. A `tls/` endpoint is refused without it, as are the
+`root_ca_certificate`, `listen_*`, `connect_*` credential options and
+`use_public_pki: true`. Only TLS 1.3 is accepted and both sides must present a
+certificate. `with_link_authorizer` additionally filters inbound messages by that
+identity.
+
+Bombay's approved deployment requires explicit TLS connection/listen addresses with
+multicast and gossip discovery disabled. Enabling the transport feature alone does
+not configure those deployment requirements. Actor admission and the issuing of
+identities belong to the Bombay integration.
 
 The currently verified published dependency spelling is:
 

@@ -25,7 +25,6 @@ mod multicast;
 #[cfg(feature = "quic")]
 pub mod quic;
 pub mod tcp;
-#[cfg(feature = "tls")]
 pub mod tls;
 mod unicast;
 
@@ -37,6 +36,11 @@ pub use dscp::*;
 pub use listener::*;
 pub use multicast::*;
 use serde::Serialize;
+#[cfg(feature = "tls")]
+pub use tls::{
+    ClientConfigSource, PeerIdentityExtractor, ProgrammaticTlsConfig, ServerConfigSource,
+};
+pub use tls::{VerifiedLinkIdentity, VerifiedLinkScope, VerifiedPeerDirection};
 pub use unicast::*;
 use zenoh_protocol::{
     core::{Locator, Metadata, PriorityRange, Reliability},

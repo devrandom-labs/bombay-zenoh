@@ -281,7 +281,7 @@ impl CloseBuilder<crate::Session> {
 
 #[cfg(all(test, feature = "transport_tls"))]
 mod tests {
-    use crate::api::session::tls_configuration;
+    use crate::api::session::{open_tls_session, tls_configuration};
     use std::{
         io::ErrorKind,
         net::{SocketAddr, TcpListener},
@@ -297,7 +297,7 @@ mod tests {
             .endpoints
             .set(vec!["tls/127.0.0.1:0".parse().unwrap()])
             .unwrap();
-        let session = crate::open(config).start().await.unwrap();
+        let session = open_tls_session(config).start().await.unwrap();
         let runtime = session.runtime().static_runtime().unwrap();
         let address = runtime.get_locators()[0]
             .address()

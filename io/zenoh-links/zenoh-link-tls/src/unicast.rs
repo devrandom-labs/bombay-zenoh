@@ -13,13 +13,7 @@
 //
 #[cfg(all(feature = "uring", target_os = "linux"))]
 use std::os::fd::RawFd;
-use std::{
-    convert::TryInto,
-    fmt::{self, Debug},
-    net::SocketAddr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{convert::TryInto, fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -27,33 +21,45 @@ use tokio::{
     io::{split, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
     net::{TcpListener, TcpStream},
     sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, TryAcquireError},
+    task::JoinSet,
+    time::{sleep, timeout},
 };
-use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
+use tokio_rustls::{
+    rustls::{CommonState, ProtocolVersion},
+    server::TlsStream as ServerTlsStream,
+    TlsAcceptor, TlsConnector, TlsStream,
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::instrument::WithSubscriber;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use zenoh_core::{bail, zasynclock};
 use zenoh_link_commons::{
     get_ip_interface_names,
-    tls::expiration::{LinkCertExpirationManager, LinkWithCertExpiration},
+    tls::{
+        expiration::{LinkCertExpirationManager, LinkWithCertExpiration},
+        PeerIdentityExtractor, ProgrammaticTlsConfig, ServerConfigSource,
+    },
     LinkAuthId, LinkManagerUnicastTrait, LinkUnicast, LinkUnicastTrait, ListenersUnicastIP,
-    NewLinkChannelSender, BIND_INTERFACE, BIND_SOCKET,
+    NewLinkChannelSender, VerifiedLinkIdentity, VerifiedPeerDirection, BIND_INTERFACE, BIND_SOCKET,
 };
 use zenoh_protocol::{
     core::{EndPoint, Locator, Priority},
     transport::BatchSize,
 };
 use zenoh_result::{zerror, ZResult};
+use zenoh_runtime::ZRuntime;
 
 use crate::{
-    utils::{
-        get_tls_addr, get_tls_host, get_tls_server_name, TlsClientConfig, TlsResources,
-        TlsServerConfig,
-    },
+    utils::{get_tls_addr, get_tls_host, get_tls_server_name, TlsEndpointOptions, TlsResources},
     TLS_ACCEPT_THROTTLE_TIME, TLS_DEFAULT_MTU, TLS_LINGER_TIMEOUT, TLS_LOCATOR_PREFIX,
 };
 
 #[cfg(test)]
 mod tests;
+
+/// The number of connections that a listener authenticates at once. The next ones wait in the
+/// backlog of the socket, so that unauthenticated peers cannot exhaust this process.
+const MAX_PENDING_HANDSHAKES: usize = 128;
 
 #[derive(Default, Debug, PartialEq, Eq, Hash)]
 pub struct TlsCommonName(String);
@@ -288,6 +294,7 @@ pub struct LinkManagerUnicastTls {
     listeners: ListenersUnicastIP,
     blocking_tasks: TaskTracker,
     connections: Option<Arc<Semaphore>>,
+    programmatic_tls: Option<ProgrammaticTlsConfig>,
 }
 
 impl fmt::Debug for LinkManagerUnicastTls {
@@ -295,6 +302,7 @@ impl fmt::Debug for LinkManagerUnicastTls {
         f.debug_struct("LinkManagerUnicastTls")
             .field("manager", &self.manager)
             .field("listeners", &self.listeners)
+            .field("programmatic_tls", &self.programmatic_tls)
             .finish()
     }
 }
@@ -306,10 +314,24 @@ impl LinkManagerUnicastTls {
             listeners: ListenersUnicastIP::new(),
             blocking_tasks: TaskTracker::new(),
             connections: None,
+            programmatic_tls: None,
         }
     }
 
-    /// Track credential reads and hostname lookups until they finish.
+    /// Set the TLS 1.3 policy of the owning session. Without it, this manager
+    /// refuses to listen and to dial.
+    pub fn with_programmatic_tls(mut self, config: ProgrammaticTlsConfig) -> Self {
+        self.programmatic_tls = Some(config);
+        self
+    }
+
+    fn programmatic_tls(&self) -> ZResult<&ProgrammaticTlsConfig> {
+        Ok(self.programmatic_tls.as_ref().ok_or_else(|| {
+            zerror!("Bombay TLS links require programmatic KERI TLS 1.3 configuration")
+        })?)
+    }
+
+    /// Track hostname lookups until they finish.
     pub fn with_blocking_tasks(mut self, tasks: TaskTracker) -> Self {
         self.blocking_tasks = tasks;
         self
@@ -345,6 +367,7 @@ fn reserve_connection(
 #[async_trait]
 impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
     async fn new_link(&self, endpoint: EndPoint) -> ZResult<LinkUnicast> {
+        let tls = self.programmatic_tls()?;
         let mut connection = self.resources(reserve_connection(self.connections.as_ref())?);
         let epaddr = endpoint.address();
         let epconf = endpoint.config();
@@ -362,14 +385,15 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
         }
 
         // Initialize the TLS Config
-        let client_config = TlsClientConfig::new(&epconf, &mut connection)
+        let options = TlsEndpointOptions::new(&epconf, &mut connection)
             .await
             .map_err(|e| zerror!(e => "Cannot configure TLS connection to {epaddr}"))?;
-        let config = Arc::new(client_config.client_config);
-        let connector = TlsConnector::from(config);
+        let client_config = (tls.client_config)(&endpoint)
+            .map_err(|e| zerror!(e => "Cannot configure TLS connection to {epaddr}"))?;
+        let connector = TlsConnector::from(client_config);
 
         // Initialize the TcpStream
-        let (tcp_stream, src_addr, dst_addr) = client_config
+        let (tcp_stream, src_addr, dst_addr) = options
             .tcp_socket_config
             .new_link(&addr)
             .await
@@ -382,41 +406,49 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
             })?;
 
         // Initialize the TlsStream
-        let tls_stream = connector
-            .connect(server_name.to_owned(), tcp_stream)
-            .await
-            .map_err(|e| {
-                zerror!(
-                    "Can not create a new TLS link bound to {:?}: {}",
-                    server_name,
-                    e
-                )
-            })?;
+        let tls_stream = timeout(
+            options.handshake_timeout,
+            connector.connect(server_name.to_owned(), tcp_stream),
+        )
+        .await
+        .map_err(|e| zerror!(e => "TLS handshake with {epaddr} timed out"))?
+        .map_err(|e| {
+            zerror!(
+                "Can not create a new TLS link bound to {:?}: {}",
+                server_name,
+                e
+            )
+        })?;
 
         let (_, tls_conn) = tls_stream.get_ref();
-        let auth_identifier = get_server_cert_common_name(tls_conn)?;
-        let certchain_expiration_time = get_cert_chain_expiration(&tls_conn.peer_certificates())?
-            .expect("server should have certificate chain");
-
+        let identity = verify_peer(
+            tls_conn,
+            VerifiedPeerDirection::OutboundServer(&endpoint),
+            &tls.extract_peer_identity,
+        )
+        .map_err(|e| zerror!(e => "Refused TLS peer at {epaddr}"))?;
+        let expiration_time = if options.close_link_on_expiration {
+            get_cert_chain_expiration(&tls_conn.peer_certificates())?
+        } else {
+            None
+        };
         let tls_stream = TlsStream::Client(tls_stream);
 
         let link = Arc::<LinkUnicastTls>::new_cyclic(|weak_link| {
-            let mut expiration_manager = None;
-            if client_config.tls_close_link_on_expiration {
-                // setup expiration manager
-                expiration_manager = Some(LinkCertExpirationManager::new(
+            let expiration_manager = expiration_time.map(|expiration_time| {
+                LinkCertExpirationManager::new(
                     weak_link.clone(),
                     src_addr,
                     dst_addr,
                     TLS_LOCATOR_PREFIX,
-                    certchain_expiration_time,
-                ))
-            }
+                    expiration_time,
+                )
+            });
             LinkUnicastTls::new(
                 tls_stream,
                 src_addr,
                 dst_addr,
-                auth_identifier.into(),
+                LinkAuthId::KeriTls(identity),
                 expiration_manager,
                 connection.permit,
             )
@@ -426,6 +458,10 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
     }
 
     async fn new_listener(&self, endpoint: EndPoint) -> ZResult<Locator> {
+        let tls = self.programmatic_tls()?;
+        let server_config = tls.server_config.clone().ok_or_else(|| {
+            zerror!("The programmatic KERI TLS 1.3 configuration has no server configuration")
+        })?;
         let epaddr = endpoint.address();
         let epconf = endpoint.config();
 
@@ -434,12 +470,12 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
         let host = get_tls_host(&epaddr)?;
 
         // Initialize TlsConfig
-        let tls_server_config = TlsServerConfig::new(&epconf, &mut resources)
+        let options = TlsEndpointOptions::new(&epconf, &mut resources)
             .await
             .map_err(|e| zerror!(e => "Cannot configure TLS listener on {addr}"))?;
 
         // Initialize the TcpListener
-        let (socket, local_addr) = tls_server_config
+        let (socket, local_addr) = options
             .tcp_socket_config
             .new_listener(&addr)
             .map_err(|e| zerror!("Can not create a new TLS listener on {}: {}", addr, e))?;
@@ -450,23 +486,17 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
         let token = self.listeners.token.child_token();
 
         let task = {
-            let acceptor = TlsAcceptor::from(Arc::new(tls_server_config.server_config));
+            let listener_tls = ListenerTls {
+                server_config,
+                extract_peer_identity: tls.extract_peer_identity.clone(),
+                handshake_timeout: options.handshake_timeout,
+                close_link_on_expiration: options.close_link_on_expiration,
+            };
             let token = token.clone();
             let manager = self.manager.clone();
             let connections = self.connections.clone();
 
-            async move {
-                accept_task(
-                    socket,
-                    acceptor,
-                    token,
-                    manager,
-                    connections,
-                    tls_server_config.tls_handshake_timeout,
-                    tls_server_config.tls_close_link_on_expiration,
-                )
-                .await
-            }
+            async move { accept_task(socket, listener_tls, token, manager, connections).await }
         };
 
         // Update the endpoint locator address
@@ -512,14 +542,19 @@ impl LinkManagerUnicastTrait for LinkManagerUnicastTls {
     }
 }
 
+struct ListenerTls {
+    server_config: ServerConfigSource,
+    extract_peer_identity: PeerIdentityExtractor,
+    handshake_timeout: Duration,
+    close_link_on_expiration: bool,
+}
+
 async fn accept_task(
     socket: TcpListener,
-    acceptor: TlsAcceptor,
+    tls: ListenerTls,
     token: CancellationToken,
     manager: NewLinkChannelSender,
     connections: Option<Arc<Semaphore>>,
-    tls_handshake_timeout: Duration,
-    tls_close_link_on_expiration: bool,
 ) -> ZResult<()> {
     let src_addr = socket.local_addr().map_err(|e| {
         let e = zerror!("Can not accept TLS connections: {}", e);
@@ -528,11 +563,19 @@ async fn accept_task(
     })?;
 
     tracing::trace!("Ready to accept TLS connections on: {:?}", src_addr);
+    let tls = Arc::new(tls);
+    let mut handshakes = JoinSet::new();
     loop {
         tokio::select! {
             _ = token.cancelled() => break,
 
-            res = socket.accept() => {
+            Some(finished) = handshakes.join_next() => {
+                if let Err(cause) = finished {
+                    tracing::error!("TLS handshake task failed: {cause}");
+                }
+            }
+
+            res = socket.accept(), if handshakes.len() < MAX_PENDING_HANDSHAKES => {
                 match res {
                     Ok((tcp_stream, dst_addr)) => {
                         let connection = match reserve_connection(connections.as_ref()) {
@@ -542,96 +585,19 @@ async fn accept_task(
                                 continue;
                             }
                         };
-                        // This listener retains one handshake until handoff or rejection.
-                        let handshake = tokio::select! {
-                            _ = token.cancelled() => break,
-                            original = tokio::time::timeout(
-                                tls_handshake_timeout,
-                                acceptor.accept(tcp_stream),
-                            ) => original,
-                        };
-                        let tls_stream = match handshake {
-                            Ok(Ok(stream)) => stream,
-                            Ok(Err(cause)) => {
-                                tracing::warn!("TLS handshake from {dst_addr} failed: {cause}");
-                                drop(connection);
-                                tokio::time::sleep(Duration::from_micros(*TLS_ACCEPT_THROTTLE_TIME)).await;
-                                continue;
-                            }
-                            Err(cause) => {
-                                tracing::warn!("TLS handshake from {dst_addr} timed out: {cause}");
-                                drop(connection);
-                                tokio::time::sleep(Duration::from_micros(*TLS_ACCEPT_THROTTLE_TIME)).await;
-                                continue;
-                            }
-                        };
-                        let (tcp_stream, tls_conn) = tls_stream.get_ref();
-                        let src_addr =  match tcp_stream.local_addr()  {
-                            Ok(sa) => sa,
-                            Err(e) => {
-                                tracing::debug!("Can not accept TLS connection: {}", e);
-                                continue;
-                            }
-                        };
-                        let auth_identifier = match get_client_cert_common_name(tls_conn) {
-                            Ok(auth_id) => auth_id,
-                            Err(e) => {
-                                tracing::warn!("Error getting client cert common name: {e}");
-                                continue;
-                            }
-                        };
-
-                        // Get certificate chain expiration
-                        let mut maybe_expiration_time = None;
-                        if tls_close_link_on_expiration {
-                            let exp = match get_cert_chain_expiration(&tls_conn.peer_certificates()) {
-                                Ok(exp) => exp,
-                                Err(e) => {
-                                    tracing::warn!("Error getting client cert expiration: {e}");
-                                    continue;
-                                }
-                            };
-                            match exp {
-                                exp @ Some(_) => maybe_expiration_time = exp,
-                                None => tracing::warn!(
-                                    "Cannot monitor expiration for TLS link {:?} => {:?}: client does not have certificates",
-                                    src_addr,
-                                    dst_addr,
-                                ),
-                            }
-                        }
-
-                        tracing::debug!("Accepted TLS connection on {:?}: {:?}. {:?}.", src_addr, dst_addr, auth_identifier);
-                        // Create the new link object
-                        let link = Arc::<LinkUnicastTls>::new_cyclic(|weak_link| {
-                            let mut expiration_manager = None;
-                            if let Some(certchain_expiration_time) = maybe_expiration_time {
-                                // setup expiration manager
-                                expiration_manager = Some(LinkCertExpirationManager::new(
-                                    weak_link.clone(),
-                                    src_addr,
-                                    dst_addr,
-                                    TLS_LOCATOR_PREFIX,
-                                    certchain_expiration_time,
-                                ));
-                            }
-                            LinkUnicastTls::new(
-                                tokio_rustls::TlsStream::Server(tls_stream),
-                                src_addr,
-                                dst_addr,
-                                auth_identifier.into(),
-                                expiration_manager,
-                                connection,
-                            )
-                        });
-
-                        // Communicate the new link to the initial transport manager
-                        if let Err(rejected) =
-                            manager.try_send(LinkUnicast::from(link as Arc<dyn LinkUnicastTrait>))
-                        {
-                            // Both refusal reasons close only their untransferred original.
-                            rejected.into_inner().close().await?;
-                        }
+                        // A peer that stalls its handshake must not delay the others.
+                        let handshake = accept_link(
+                            tcp_stream,
+                            dst_addr,
+                            Arc::clone(&tls),
+                            token.child_token(),
+                            manager.clone(),
+                            connection,
+                        );
+                        handshakes.spawn_on(
+                            handshake.with_current_subscriber(),
+                            &ZRuntime::Acceptor,
+                        );
                     }
                     Err(e) => {
                         tracing::warn!("{}. Hint: increase the system open file limit.", e);
@@ -641,52 +607,142 @@ async fn accept_task(
                         //       Linux systems this limit can be changed by using the "ulimit" command line
                         //       tool. In case of systemd-based systems, this can be changed by using the
                         //       "sysctl" command line tool.
-                        tokio::time::sleep(Duration::from_micros(*TLS_ACCEPT_THROTTLE_TIME)).await;
+                        sleep(Duration::from_micros(*TLS_ACCEPT_THROTTLE_TIME)).await;
                     }
                 }
             }
         }
     }
 
+    // Free the address first, then wait for the handshakes, which observe the same cancellation.
+    drop(socket);
+    while handshakes.join_next().await.is_some() {}
     Ok(())
 }
 
-fn get_client_cert_common_name(tls_conn: &rustls::CommonState) -> ZResult<TlsAuthId> {
-    if let Some(client_certs) = tls_conn.peer_certificates() {
-        let (_, cert) = X509Certificate::from_der(client_certs[0].as_ref())?;
-        let subject_name = &cert
-            .subject
-            .iter_common_name()
-            .next()
-            .and_then(|cn| cn.as_str().ok());
+/// Authenticates one accepted connection and hands its link over to the transport manager.
+async fn accept_link(
+    tcp_stream: TcpStream,
+    dst_addr: SocketAddr,
+    tls: Arc<ListenerTls>,
+    token: CancellationToken,
+    manager: NewLinkChannelSender,
+    connection: Option<OwnedSemaphorePermit>,
+) {
+    // Read per connection: a rotated certificate applies from here on.
+    let acceptor = TlsAcceptor::from((tls.server_config)());
+    let handshake = tokio::select! {
+        _ = token.cancelled() => return,
+        original = timeout(tls.handshake_timeout, acceptor.accept(tcp_stream)) => original,
+    };
+    let refusal = match handshake {
+        Ok(Ok(tls_stream)) => {
+            match authenticated_link(tls_stream, dst_addr, &tls, connection) {
+                // Communicate the new link to the initial transport manager
+                Ok(link) => {
+                    if let Err(rejected) = manager.try_send(link) {
+                        close_rejected(&rejected.into_inner(), dst_addr, tls.handshake_timeout)
+                            .await;
+                    }
+                }
+                Err(cause) => tracing::warn!("Refused TLS peer {dst_addr}: {cause}"),
+            }
+            return;
+        }
+        Ok(Err(cause)) => {
+            drop(connection);
+            format!("failed: {cause}")
+        }
+        Err(cause) => {
+            drop(connection);
+            format!("timed out: {cause}")
+        }
+    };
+    tracing::warn!("TLS handshake from {dst_addr} {refusal}");
+    // Hold the place among the pending handshakes to limit the rate of failures.
+    let throttle = Duration::from_micros(*TLS_ACCEPT_THROTTLE_TIME);
+    token.run_until_cancelled(sleep(throttle)).await;
+}
 
-        Ok(TlsAuthId {
-            auth_value: subject_name.map(|cn| cn.to_string()),
-        })
-    } else {
-        Ok(TlsAuthId { auth_value: None })
+/// Closes a link that the transport manager did not take. Its peer may already be gone, which
+/// concerns no other connection.
+async fn close_rejected(link: &LinkUnicast, dst_addr: SocketAddr, limit: Duration) {
+    match timeout(limit, link.close()).await {
+        Ok(Ok(())) => tracing::debug!("Closed the TLS link from {dst_addr}: not accepted"),
+        Ok(Err(cause)) => tracing::debug!("Cannot close the TLS link from {dst_addr}: {cause}"),
+        Err(cause) => tracing::debug!("Closing the TLS link from {dst_addr} took long: {cause}"),
     }
 }
 
-fn get_server_cert_common_name(tls_conn: &rustls::ClientConnection) -> ZResult<TlsAuthId> {
-    let serv_certs = tls_conn.peer_certificates().unwrap();
-    let mut auth_id = TlsAuthId { auth_value: None };
+fn authenticated_link(
+    tls_stream: ServerTlsStream<TcpStream>,
+    dst_addr: SocketAddr,
+    tls: &ListenerTls,
+    connection: Option<OwnedSemaphorePermit>,
+) -> ZResult<LinkUnicast> {
+    let (tcp_stream, tls_conn) = tls_stream.get_ref();
+    let src_addr = tcp_stream
+        .local_addr()
+        .map_err(|e| zerror!(e => "Cannot read the local address"))?;
+    let identity = verify_peer(
+        tls_conn,
+        VerifiedPeerDirection::InboundClient,
+        &tls.extract_peer_identity,
+    )?;
 
-    // Need the first certificate in the chain so no need for looping
-    if let Some(item) = serv_certs.iter().next() {
-        let (_, cert) = X509Certificate::from_der(item.as_ref())?;
-        let subject_name = &cert
-            .subject
-            .iter_common_name()
-            .next()
-            .and_then(|cn| cn.as_str().ok());
+    // Get certificate chain expiration
+    let expiration_time = if tls.close_link_on_expiration {
+        get_cert_chain_expiration(&tls_conn.peer_certificates())
+            .map_err(|e| zerror!(e => "Cannot read the expiration of the client certificate"))?
+    } else {
+        None
+    };
 
-        auth_id = TlsAuthId {
-            auth_value: subject_name.map(|cn| cn.to_string()),
-        };
-        return Ok(auth_id);
+    tracing::debug!(
+        "Accepted TLS connection on {:?}: {:?}. {:?}.",
+        src_addr,
+        dst_addr,
+        identity
+    );
+    // Create the new link object
+    let link = Arc::<LinkUnicastTls>::new_cyclic(|weak_link| {
+        let expiration_manager = expiration_time.map(|expiration_time| {
+            LinkCertExpirationManager::new(
+                weak_link.clone(),
+                src_addr,
+                dst_addr,
+                TLS_LOCATOR_PREFIX,
+                expiration_time,
+            )
+        });
+        LinkUnicastTls::new(
+            TlsStream::Server(tls_stream),
+            src_addr,
+            dst_addr,
+            LinkAuthId::KeriTls(identity),
+            expiration_manager,
+            connection,
+        )
+    });
+    Ok(LinkUnicast::from(link as Arc<dyn LinkUnicastTrait>))
+}
+
+/// Identifies the peer of a completed handshake, or refuses the connection.
+fn verify_peer(
+    connection: &CommonState,
+    direction: VerifiedPeerDirection<'_>,
+    extract_peer_identity: &PeerIdentityExtractor,
+) -> ZResult<VerifiedLinkIdentity> {
+    let version = connection.protocol_version();
+    if version != Some(ProtocolVersion::TLSv1_3) {
+        bail!("negotiated {version:?} instead of TLS 1.3");
     }
-    Ok(auth_id)
+    match connection.peer_certificates() {
+        Some(certificates) if !certificates.is_empty() => {
+            extract_peer_identity(certificates, direction)
+        }
+        _ => bail!("the peer presented no certificate"),
+    }
 }
 
 /// Returns the minimum value of the `not_after` field in the given certificate chain.
@@ -705,24 +761,4 @@ fn get_cert_chain_expiration(
         }
     }
     Ok(link_expiration)
-}
-
-struct TlsAuthId {
-    auth_value: Option<String>,
-}
-
-impl Debug for TlsAuthId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Common Name: {}",
-            self.auth_value.as_deref().unwrap_or("None")
-        )
-    }
-}
-
-impl From<TlsAuthId> for LinkAuthId {
-    fn from(value: TlsAuthId) -> Self {
-        LinkAuthId::Tls(value.auth_value.clone())
-    }
 }

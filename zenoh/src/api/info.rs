@@ -17,7 +17,7 @@
 use zenoh_config::{wrappers::ZenohId, WhatAmI};
 #[cfg(feature = "unstable")]
 use zenoh_core::{Resolve, ResolveClosure};
-use zenoh_link::LinkAuthId;
+use zenoh_link::{LinkAuthId, VerifiedLinkIdentity};
 use zenoh_protocol::core::{Locator, Reliability};
 use zenoh_transport::TransportPeer;
 
@@ -352,6 +352,7 @@ pub struct Link {
     pub(crate) is_streamed: bool,
     pub(crate) interfaces: Vec<String>,
     pub(crate) auth_identifier: Option<String>,
+    pub(crate) keri_identity: Option<VerifiedLinkIdentity>,
     pub(crate) priorities: Option<(u8, u8)>,
     pub(crate) reliability: Option<Reliability>,
 }
@@ -360,6 +361,7 @@ impl Link {
     pub(crate) fn new(zid: ZenohId, link: &zenoh_link_commons::Link, is_qos: bool) -> Self {
         let auth_identifier = match &link.auth_identifier {
             LinkAuthId::Tls(Some(s)) | LinkAuthId::Quic(Some(s)) => Some(s.clone()),
+            LinkAuthId::KeriTls(identity) => Some(identity.node_aid.to_string()),
             LinkAuthId::Tls(None)
             | LinkAuthId::Quic(None)
             | LinkAuthId::Tcp
@@ -408,6 +410,7 @@ impl Link {
             is_streamed: link.is_streamed,
             interfaces: link.interfaces.clone(),
             auth_identifier,
+            keri_identity: link.auth_identifier.keri_identity().cloned(),
             priorities,
             reliability,
         }
@@ -425,6 +428,7 @@ impl Link {
             is_streamed: false,
             interfaces: Vec::new(),
             auth_identifier: None,
+            keri_identity: None,
             priorities: None,
             reliability: None,
         }
@@ -479,6 +483,12 @@ impl Link {
     #[inline]
     pub fn auth_identifier(&self) -> Option<&str> {
         self.auth_identifier.as_deref()
+    }
+
+    /// Gets the KERI identity that the remote peer proved during the TLS handshake (if any).
+    #[inline]
+    pub fn keri_identity(&self) -> Option<&VerifiedLinkIdentity> {
+        self.keri_identity.as_ref()
     }
 
     /// Gets the optional priority range (min, max) associated with the link.

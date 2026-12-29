@@ -139,7 +139,10 @@ impl TransportLinkUnicastUniversal {
             queue_alloc: transport.manager.config.queue_alloc,
             #[cfg(feature = "transport_tls")]
             tls_link: (transport.manager.tls_connections.is_some()
-                && matches!(link.link.get_auth_id(), LinkAuthId::Tls(_)))
+                && matches!(
+                    link.link.get_auth_id(),
+                    LinkAuthId::Tls(_) | LinkAuthId::KeriTls(_)
+                ))
             .then(|| link.link.clone()),
         };
 
@@ -683,7 +686,7 @@ mod receive_budget {
 
 #[cfg(all(test, feature = "transport_tls"))]
 mod transmit_retirement {
-    use std::{num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
+    use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
     use tokio::{sync::Mutex, time::timeout};
     use zenoh_config::Config;
@@ -693,6 +696,7 @@ mod transmit_retirement {
         transport::{init::ext::PatchType, KeepAlive},
     };
     use zenoh_runtime::ZRuntime;
+    use zenoh_test_tls::open_tls;
 
     use super::{
         super::transport::ClosableCallback, BatchConfig, TransportLinkUnicast,
@@ -708,16 +712,7 @@ mod transmit_retirement {
     };
 
     fn endpoint(address: &str) -> EndPoint {
-        let certificates = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../zenoh-links/zenoh-link-tls/tests/fixtures/tls-ownership");
-        let ca = certificates.join("root-ca.pem");
-        let certificate = certificates.join("localhost-certificate.pem");
-        let key = certificates.join("localhost-private-key.pem");
-        let configuration = format!(
-            "root_ca_certificate_file={};listen_certificate_file={};listen_private_key_file={};connect_certificate_file={};connect_private_key_file={};enable_mtls=true;verify_name_on_connect=true;use_public_pki=false",
-            ca.display(), certificate.display(), key.display(), certificate.display(), key.display()
-        );
-        EndPoint::new("tls", address, "", configuration).unwrap()
+        EndPoint::new("tls", address, "", "").unwrap()
     }
 
     #[test]
@@ -751,6 +746,7 @@ mod transmit_retirement {
                         is_qos: false,
                         is_lowlatency: false,
                         patch: PatchType::CURRENT,
+                        identity: None,
                     }),
                     priority_tx: Arc::new([TransportPriorityTx::make(resolution).unwrap()]),
                     priority_rx: Arc::new([]),
@@ -759,9 +755,11 @@ mod transmit_retirement {
                     status: Arc::new(Mutex::new(TransportStatus::Uninitialized)),
                 };
                 let (publication, incoming) = flume::bounded(1);
-                let listener = LinkManagerUnicastTls::new(publication.clone());
+                let listener = LinkManagerUnicastTls::new(publication.clone())
+                    .with_programmatic_tls(open_tls("B_listener"));
                 let caller =
-                    LinkManagerUnicastTls::with_connection_limit(publication, slots.clone());
+                    LinkManagerUnicastTls::with_connection_limit(publication, slots.clone())
+                        .with_programmatic_tls(open_tls("B_caller"));
                 let locator = listener
                     .new_listener(endpoint("localhost:0"))
                     .await

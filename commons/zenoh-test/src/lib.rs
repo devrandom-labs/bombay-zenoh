@@ -40,7 +40,7 @@ use std::{
 
 #[cfg(feature = "internal")]
 use zenoh::internal::runtime::{Runtime, RuntimeBuilder};
-use zenoh::{Session, Wait};
+use zenoh::{session::OpenBuilder, Session, Wait};
 use zenoh_config::WhatAmI;
 use zenoh_core::ztimeout;
 use zenoh_link::EndPoint;
@@ -116,6 +116,9 @@ pub async fn close_session(peer01: Session, peer02: Session) {
     ztimeout!(peer02.close()).unwrap();
 }
 
+type Configure =
+    dyn Fn(OpenBuilder<zenoh_config::Config>) -> OpenBuilder<zenoh_config::Config> + Send + Sync;
+
 /// Manages session lifecycle for integration tests.
 ///
 /// `TestSessions` keeps track of every listener and connector it opens so that
@@ -130,6 +133,7 @@ pub async fn close_session(peer01: Session, peer02: Session) {
 /// If you need locators from a previously opened listener, call
 /// [`get_locators_from_session`] directly.
 pub struct TestSessions {
+    configure: Box<Configure>,
     locators: Vec<EndPoint>,
     listener_sessions: Vec<Session>,
     connector_sessions: Vec<Session>,
@@ -144,11 +148,28 @@ impl Default for TestSessions {
 impl TestSessions {
     /// Creates an empty `TestSessions` with no sessions and no stored locators.
     pub fn new() -> Self {
+        Self::configuring(|builder| builder)
+    }
+
+    /// Creates an empty `TestSessions` that passes the builder of every session it
+    /// opens through `configure`, for options the configuration cannot carry.
+    pub fn configuring<F>(configure: F) -> Self
+    where
+        F: Fn(OpenBuilder<zenoh_config::Config>) -> OpenBuilder<zenoh_config::Config>
+            + Send
+            + Sync
+            + 'static,
+    {
         TestSessions {
+            configure: Box::new(configure),
             locators: vec![],
             listener_sessions: vec![],
             connector_sessions: vec![],
         }
+    }
+
+    fn builder(&self, config: zenoh_config::Config) -> OpenBuilder<zenoh_config::Config> {
+        (self.configure)(zenoh::open(config))
     }
 
     /// Builds a listener [`Config`](zenoh_config::Config) that listens on
@@ -203,7 +224,7 @@ impl TestSessions {
     /// Opens a listener session with the given config, stores it, and updates
     /// the internal locators.
     pub async fn open_listener_with_cfg(&mut self, config: zenoh_config::Config) -> Session {
-        let session = ztimeout!(zenoh::open(config)).unwrap();
+        let session = ztimeout!(self.builder(config)).unwrap();
         let locators = get_locators_from_session(&session).await;
 
         println!("Listening to {:?}", locators);
@@ -215,7 +236,7 @@ impl TestSessions {
 
     /// Opens a listener session with the given config (blocking version).
     pub fn open_listener_with_cfg_sync(&mut self, config: zenoh_config::Config) -> Session {
-        let session = zenoh::open(config).wait().unwrap();
+        let session = self.builder(config).wait().unwrap();
         let locators = get_locators_from_session_sync(&session);
 
         println!("Listening to {:?}", locators);
@@ -234,7 +255,7 @@ impl TestSessions {
     /// Opens a connector session with the given config and tracks it for
     /// later teardown.
     pub async fn open_connector_with_cfg(&mut self, config: zenoh_config::Config) -> Session {
-        let session = ztimeout!(zenoh::open(config)).unwrap();
+        let session = ztimeout!(self.builder(config)).unwrap();
         self.connector_sessions.push(session.clone());
 
         session
@@ -242,7 +263,7 @@ impl TestSessions {
 
     /// Opens a connector session with the given config (blocking version).
     pub fn open_connector_with_cfg_sync(&mut self, config: zenoh_config::Config) -> Session {
-        let session = zenoh::open(config).wait().unwrap();
+        let session = self.builder(config).wait().unwrap();
         self.connector_sessions.push(session.clone());
 
         session
@@ -283,7 +304,7 @@ impl TestSessions {
     /// the resolved port so both share the same multicast group.
     pub async fn open_pairs_multicast(&mut self, endpoint: &str) -> (Session, Session) {
         let config = self.get_listener_config(endpoint, 1);
-        let session01 = ztimeout!(zenoh::open(config.clone())).unwrap();
+        let session01 = ztimeout!(self.builder(config.clone())).unwrap();
         self.listener_sessions.push(session01.clone());
         let locator = session01
             .info()
@@ -295,7 +316,7 @@ impl TestSessions {
             .to_string();
         println!("Connecting to {:?}", locator);
         let config = self.get_listener_config(&locator, 1);
-        let session02 = ztimeout!(zenoh::open(config)).unwrap();
+        let session02 = ztimeout!(self.builder(config)).unwrap();
         self.listener_sessions.push(session02.clone());
 
         (session01, session02)

@@ -28,7 +28,8 @@ use crate::net::routing::{
     dispatcher::{
         face::InterestState,
         interests::{
-            CurrentInterest, CurrentInterestCleanup, PendingCurrentInterest, RemoteInterest,
+            retire_local_interests, CurrentInterest, CurrentInterestCleanup,
+            PendingCurrentInterest, RemoteInterest,
         },
         region::RegionMap,
         resource::Resource,
@@ -181,36 +182,11 @@ impl HatInterestTrait for Hat {
 
         // NOTE(regions): clients have at most one north-bound remote, this invariant is enforced in
         // the orchestrator.
-        if let Some(dst_face) = self
-            .owned_faces_mut(ctx.tables)
-            .next()
-            .map(get_mut_unchecked)
-        {
-            dst_face.local_interests.retain(|id, local_interest| {
-                if local_interest == remote_interest {
-                    dst_face.primitives.send_interest(RoutingContext::with_expr(
-                        &mut Interest {
-                            id: *id,
-                            mode: InterestMode::Final,
-                            // NOTE: InterestMode::Final options are undefined in the current protocol specification,
-                            // they are initialized here for internal use by local egress interceptors.
-                            options: remote_interest.options,
-                            wire_expr: None,
-                            ext_qos: interest::ext::QoSType::INTEREST,
-                            ext_tstamp: None,
-                            ext_nodeid: interest::ext::NodeIdType::DEFAULT,
-                        },
-                        local_interest
-                            .res
-                            .as_ref()
-                            .map(|res| res.expr().to_string())
-                            .unwrap_or_default(),
-                    ));
-                    return false;
-                }
-                true
-            });
+        if let Some(dst_face) = self.owned_faces_mut(ctx.tables).next() {
+            retire_local_interests(get_mut_unchecked(dst_face), remote_interest);
         }
+
+        self.disable_all_routes(ctx.tables);
     }
 
     #[tracing::instrument(level = "debug", skip(ctx), ret)]
@@ -289,7 +265,7 @@ impl HatInterestTrait for Hat {
         _res: Option<Arc<Resource>>,
         _other_matches: HashMap<Arc<Resource>, SubscriberInfo>,
     ) {
-        unreachable!("south-bound client hat")
+        tracing::error!("Client hats have no south-bound face");
     }
 
     fn send_current_queryables(
@@ -299,7 +275,7 @@ impl HatInterestTrait for Hat {
         _res: Option<Arc<Resource>>,
         _other_matches: HashMap<Arc<Resource>, QueryableInfoType>,
     ) {
-        unreachable!("south-bound client hat")
+        tracing::error!("Client hats have no south-bound face");
     }
 
     fn send_current_tokens(
@@ -309,7 +285,7 @@ impl HatInterestTrait for Hat {
         _res: Option<Arc<Resource>>,
         _other_matches: HashSet<Arc<Resource>>,
     ) {
-        unreachable!("south-bound client hat")
+        tracing::error!("Client hats have no south-bound face");
     }
 
     fn propagate_current_token(
@@ -318,11 +294,11 @@ impl HatInterestTrait for Hat {
         _res: Arc<Resource>,
         _interest: CurrentInterest,
     ) {
-        unreachable!("south-bound client hat")
+        tracing::error!("Client hats have no south-bound face");
     }
 
     fn send_declare_final(&mut self, _ctx: DispatcherContext, _id: InterestId, _src: &Remote) {
-        unreachable!("south-bound client hat")
+        tracing::error!("Client hats have no south-bound face");
     }
 
     fn register_interest(
@@ -331,7 +307,7 @@ impl HatInterestTrait for Hat {
         _msg: &Interest,
         _res: Option<Arc<Resource>>,
     ) {
-        unreachable!("south-bound client hat")
+        tracing::error!("Client hats have no south-bound face");
     }
 
     fn unregister_interest(
@@ -339,7 +315,8 @@ impl HatInterestTrait for Hat {
         _ctx: DispatcherContext,
         _msg: &Interest,
     ) -> Option<RemoteInterest> {
-        unreachable!("south-bound client hat");
+        tracing::error!("Client hats have no south-bound face");
+        None
     }
 
     #[tracing::instrument(level = "trace", skip(_tables), ret)]

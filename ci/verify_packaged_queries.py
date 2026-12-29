@@ -50,6 +50,7 @@ class QuerySourceProfile(enum.Enum):
     ENDPOINT_REPROBE_COHORT = "endpoint-reprobe-cohort"
     RESPONSE_FINAL_AND_TOPIC_REVOCATION_COHORT = "response-final-and-topic-revocation-cohort"
     QUERY_SLOT_AND_ROUTER_CLOSE_COHORT = "query-slot-and-router-close-cohort"
+    PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_COHORT = "programmatic-tls-and-link-authorizer-cohort"
 
 
 def query_release_kind(source_profile, selected_kind):
@@ -62,7 +63,8 @@ def query_release_kind(source_profile, selected_kind):
                                      ReleaseKind.MATCHING_SUCCESSOR, ReleaseKind.SESSION_STARTUP_SUCCESSOR,
                                      ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,
                                      ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,
-                                     ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR),
+                                     ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR,
+                                     ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR),
         QuerySourceProfile.CONFIGURATION_COHORT: (ReleaseKind.CONFIGURATION_SUCCESSOR,),
         QuerySourceProfile.TLS_SECURITY_COHORT: (ReleaseKind.TLS_SECURITY_SUCCESSOR,),
         QuerySourceProfile.TLS_INGRESS_COHORT: (ReleaseKind.TLS_INGRESS_SUCCESSOR,),
@@ -77,6 +79,8 @@ def query_release_kind(source_profile, selected_kind):
         QuerySourceProfile.RESPONSE_FINAL_AND_TOPIC_REVOCATION_COHORT: (
             ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,),
         QuerySourceProfile.QUERY_SLOT_AND_ROUTER_CLOSE_COHORT: (ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR,),
+        QuerySourceProfile.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_COHORT: (
+            ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR,),
     }
     kind = allowed[source_profile][-1] if selected_kind is None else selected_kind
     assert kind in allowed[source_profile], "query source profile and release kind conflict"
@@ -87,7 +91,7 @@ def verify_query_profile(metadata, manifest, features=("default", "transport_tls
     owner = next(package for package in metadata["packages"] if package["manifest_path"] == str(manifest))
     node = next(node for node in metadata["resolve"]["nodes"] if node["id"] == owner["id"])
     assert node["features"] == list(features), "packaged query requires only default TLS or explicit maintainer TLS,test features"
-    assert all((dependency.get("rename") or dependency["name"]) != "zenoh-test" for dependency in owner["dependencies"]), "workspace self-dev alias escaped packaging"
+    assert all((dependency.get("rename") or dependency["name"]) not in {"zenoh-test", "zenoh-test-tls"} for dependency in owner["dependencies"]), "workspace self-dev alias escaped packaging"
     candidates = {} if candidates is None else candidates
     observed_candidates = set()
     for package in metadata["packages"]:
@@ -190,7 +194,13 @@ def main():
         default_tests = QUERY_TESTS
         if release_kind in {ReleaseKind.SESSION_STARTUP_SUCCESSOR, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,
                             ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,
-                            ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR}:
+                            ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR,
+                            ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR}:
+            startup_refusal_test = (
+                "api::builders::session::startup::tls_listener_without_programmatic_tls_refuses_startup"
+                if release_kind is ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR
+                else "api::builders::session::startup::cancellation_joins_credential_reader_after_native_timeout"
+            )
             default_tests += (
                 "api::builders::session::startup::cancel_joins_bound_listener_and_retry_workers",
                 "api::builders::session::startup::dropping_pending_opening_releases_the_listener",
@@ -199,7 +209,7 @@ def main():
                 "api::builders::session::startup::dropping_a_live_session_releases_its_listener",
                 "api::builders::session::startup::synchronous_wait_and_native_refusal_keep_their_results",
                 "api::builders::session::startup::legacy_invalid_configuration_is_returned_before_entering_executor",
-                "api::builders::session::startup::cancellation_joins_credential_reader_after_native_timeout",
+                startup_refusal_test,
                 "api::builders::session::startup::cancelling_listener_retry_skips_the_next_peer",
                 "api::builders::close::tests::close_deadline_keeps_native_teardown_owned",
                 "api::session::close_observers::another_close_waits_until_the_subscriber_channel_is_retired",
@@ -211,9 +221,17 @@ def main():
                 "net::runtime::orchestrator::tests::first_discovered_peer_completes_while_another_interface_is_busy",
                 "net::runtime::orchestrator::tests::cancelled_discovery_skips_remaining_advertised_addresses",
             )
-        if release_kind is ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR:
+        if release_kind in {ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR,
+                            ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR}:
             default_tests += (
                 "net::routing::hat::router::retirement::link_closed_after_runtime_close_leaves_the_released_tables_alone",
+            )
+        if release_kind is ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR:
+            default_tests += (
+                "api::link_authorizer::tests::peer_without_identity_only_probes_readiness",
+                "api::link_authorizer::tests::federated_peer_only_queries_the_federated_space",
+                "api::link_authorizer::tests::cluster_member_speaks_only_for_its_own_aid",
+                "api::link_authorizer::tests::cluster_router_relays_every_frame",
             )
         for profile_prefix, features, feature_arguments, query_tests in (
             ("", ("default", "transport_tls"), [], default_tests),
@@ -260,7 +278,8 @@ def main():
             corpus_hash = hashlib.sha256(corpus.read_bytes()).hexdigest()
             queue_tests = ()
             if release_kind in {ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,
-                                ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR}:
+                                ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR,
+                                ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR}:
                 queue_tests = ("tests::queue_size_is_bounded_between_1_and_64_batches",)
             for enabled, feature_arguments, configuration_tests in (
                 ([], [], (
