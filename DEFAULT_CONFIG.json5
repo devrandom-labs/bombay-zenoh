@@ -711,34 +711,17 @@
       },
       /// Configure TLS specific parameters
       tls: {
-        /// Optional positive byte limit for each TLS key, certificate chain and root file.
-        /// Applies to file sources before their PEM contents are parsed.
-        max_credential_file_bytes: null,
-        /// Path to the certificate of the certificate authority used to validate either the server
-        /// or the client's keys and certificates, depending on the node's mode. If not specified
-        /// on router mode then the default WebPKI certificates are used instead.
+        /// Bombay TLS links take their credentials and verifiers from the session owner, through
+        /// `zenoh::open(config).with_programmatic_tls(..)`. PEM credentials and CA roots are refused:
+        /// setting any of the following credential options, or `use_public_pki: true`, is an error.
         root_ca_certificate: null,
-        /// Path to the TLS listening side private key
         listen_private_key: null,
-        /// Path to the TLS listening side public certificate
         listen_certificate: null,
-        ///  Enables mTLS (mutual authentication), client authentication
-        enable_mtls: false,
-        /// Path to the TLS connecting side private key
         connect_private_key: null,
-        /// Path to the TLS connecting side certificate
         connect_certificate: null,
-        /// Whether or not to verify the matching between hostname/dns and certificate when connecting,
-        /// if set to false zenoh will disregard the common names of the certificates when verifying servers.
-        /// This could be dangerous because your CA can have signed a server cert for foo.com, that's later being used to host a server at baz.com. If you want your
-        /// ca to verify that the server at baz.com is actually baz.com, let this be true (default).
-        verify_name_on_connect: true,
-        /// Whether or not to load the default WebPKI root certificates.
-        /// If false, only certificates configured in `root_ca_certificate` will be trusted.
-        use_public_pki: true,
+        use_public_pki: false,
         /// Whether or not to close links when remote certificates expires.
         /// If set to true, links that require certificates (tls/quic) will automatically disconnect when the time of expiration of the remote certificate chain is reached
-        /// note that mTLS (client authentication) is required for a listener to disconnect a client on expiration
         close_link_on_expiration: false,
         /// Optional configuration for TCP system buffers sizes for TLS links
         ///

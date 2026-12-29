@@ -365,10 +365,10 @@ impl HatBaseTrait for Hat {
         _other_hats: RegionMap<&mut dyn HatTrait>,
     ) -> ZResult<()> {
         if oam.id == OAM_LINKSTATE {
-            debug_assert_implies!(
-                !ctx.src_face.whatami.is_peer(),
-                ctx.src_face.remote_bound.is_south()
-            );
+            if !ctx.src_face.whatami.is_peer() && ctx.src_face.remote_bound.is_north() {
+                tracing::warn!(src = %ctx.src_face, "Ignoring link state from a non-peer (illegal)");
+                return Ok(());
+            }
 
             if let ZExtBody::ZBuf(buf) = mem::take(&mut oam.body) {
                 if let Some(net) = self.net_mut() {

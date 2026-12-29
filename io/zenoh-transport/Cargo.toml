@@ -22,7 +22,7 @@ license-file = { workspace = true }
 name = "bombay-zenoh-transport"
 repository = { workspace = true }
 rust-version = "1.88.0"
-version = "1.10.12"
+version = "1.10.13"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
@@ -70,10 +70,31 @@ zenoh-util = { workspace = true }
 tokio-rustls = { workspace = true }
 zenoh-protocol = { workspace = true, features = ["test"] }
 zenoh-test = { workspace = true }
+zenoh-test-tls = { workspace = true }
 zenoh-util = { workspace = true }
 
 [lib]
 name = "zenoh_transport"
+
+[[test]]
+name = "endpoints"
+required-features = ["test"]
+
+[[test]]
+name = "unicast_bind"
+required-features = ["test"]
+
+[[test]]
+name = "unicast_openclose"
+required-features = ["test"]
+
+[[test]]
+name = "unicast_time"
+required-features = ["test"]
+
+[[test]]
+name = "unicast_transport"
+required-features = ["test"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [

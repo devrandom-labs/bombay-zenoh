@@ -31,6 +31,7 @@ use zenoh_protocol::{
     transport::{close, Close, PrioritySn, TransportMessage, TransportSn},
 };
 use zenoh_result::{bail, zerror, ZResult};
+use zenoh_runtime::ZRuntime;
 
 #[cfg(feature = "shared-memory")]
 use crate::common::shm::shm_context::UnicastTransportShmContext;
@@ -186,7 +187,7 @@ impl TransportUnicastUniversal {
         // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
         // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
         drop(status_guard);
-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
+        self.manager.del_transport_unicast(&self.config).await;
         Ok(())
     }
 
@@ -200,10 +201,11 @@ impl TransportUnicastUniversal {
             )
         };
 
-        // Notify the callback
+        // Notify the callback. If it fails, the links and the transport must still be closed.
+        let mut notified = Ok(());
         if let Some(callback) = self.callback.get().cloned() {
             let associated_link = associated_link.clone();
-            tokio::task::spawn_blocking(move || {
+            notified = tokio::task::spawn_blocking(move || {
                 callback.del_link(link);
                 if let Some(asl) = &associated_link {
                     callback.del_link(Link::new_unicast(
@@ -213,7 +215,7 @@ impl TransportUnicastUniversal {
                     ));
                 }
             })
-            .await?;
+            .await;
         }
 
         // Associated link must also be closed. run both close calls, return whichever failed first
@@ -228,6 +230,7 @@ impl TransportUnicastUniversal {
         if is_last {
             self.delete().await?;
         }
+        notified.map_err(|e| zerror!(e => "The callback of a deleted link failed"))?;
         close_stl_res.and(close_asl_res)
     }
 
@@ -288,6 +291,17 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
 
         let mut guard = zwrite!(self.links);
 
+        // The last link is gone, so the deletion of the transport is under way
+        if guard.is_retired() {
+            let e = zerror!(
+                "Can not add Link {} with peer {}: its transport is closing",
+                link,
+                self.config.zid,
+            );
+            let (l, asl) = link.fail();
+            return Err((e.into(), l, asl, close::reason::GENERIC));
+        }
+
         // Check if we can add more inbound links
         if let TransportLinkUnicastDirection::Inbound = link.inner_config().direction {
             let limit = zcondfeat!(
@@ -311,6 +325,17 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
                 let (l, asl) = link.fail();
                 return Err((e.into(), l, asl, close::reason::MAX_LINKS));
             }
+        }
+
+        // Authorization is per transport, so all its links must be the same peer.
+        if !self.config.admits(&link) {
+            let e = zerror!(
+                "Can not add Link {} with peer {}: its transport carries another KERI identity",
+                link,
+                self.config.zid,
+            );
+            let (l, asl) = link.fail();
+            return Err((e.into(), l, asl, close::reason::INVALID));
         }
 
         // Wrap the link
@@ -432,7 +457,11 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
     }
 
     async fn close_link(&self, link: Link) -> ZResult<()> {
-        self.del_link(link).await
+        // Without its last link the transport must be deleted, even if the caller stops waiting.
+        let transport = self.clone();
+        ZRuntime::Net
+            .spawn(async move { transport.del_link(link).await })
+            .await?
     }
 
     fn get_links(&self) -> Vec<Link> {
@@ -485,9 +514,15 @@ pub(super) struct TransportLinks {
     ///
     /// This order is guaranteed at insertion, and assumed at removal.
     inner: Box<[TransportLinkMarker]>,
+    /// Set together with the removal of the last link. No link may be added from then on.
+    retired: bool,
 }
 
 impl TransportLinks {
+    fn is_retired(&self) -> bool {
+        self.retired
+    }
+
     pub(super) fn get_links(&self) -> &[TransportLinkMarker] {
         &self.inner
     }
@@ -558,14 +593,16 @@ impl TransportLinks {
         };
 
         self.inner = links.into_boxed_slice();
+        self.retired |= self.inner.is_empty();
         Some((
-            self.inner.is_empty(),
+            self.retired,
             stl.into_inner(),
             asl.map(TransportLinkMarker::into_inner),
         ))
     }
 
     fn take(&mut self) -> Vec<TransportLinkUnicastUniversal> {
+        self.retired = true;
         std::mem::take(&mut self.inner)
             .into_vec()
             .into_iter()

@@ -384,6 +384,25 @@ pub mod session {
     pub use crate::net::runtime::orchestrator::EndpointReprobeOutcome;
 }
 
+/// Per-session TLS 1.3 policy, verified peer identities, and authorization of received frames.
+///
+/// Set the policy with [`OpenBuilder::with_programmatic_tls`](crate::session::OpenBuilder::with_programmatic_tls)
+/// and the authorizer with [`OpenBuilder::with_link_authorizer`](crate::session::OpenBuilder::with_link_authorizer).
+pub mod link {
+    #[cfg(feature = "transport_tls")]
+    pub use zenoh_link::{
+        tls::default_pq_tls13_provider, ClientConfigSource, PeerIdentityExtractor,
+        ProgrammaticTlsConfig, ServerConfigSource,
+    };
+    pub use zenoh_link::{
+        LinkAuthId, VerifiedLinkIdentity, VerifiedLinkScope, VerifiedPeerDirection,
+    };
+
+    pub use crate::api::link_authorizer::{
+        BombayLinkAuthorizer, LinkFrameAction, LinkFrameAuthorizer,
+    };
+}
+
 /// # Sample primitives
 ///
 /// The [`Sample`](crate::sample::Sample) structure is the data unit received

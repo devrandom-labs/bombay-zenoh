@@ -12,12 +12,11 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 
-#[cfg(feature = "shared-memory")]
-use std::sync::Arc;
 use std::{
     fmt,
     future::{Future, IntoFuture, Ready},
     pin::Pin,
+    sync::Arc,
     task::{ready, Context, Poll},
 };
 
@@ -26,14 +25,16 @@ use tokio_util::sync::CancellationToken;
 use zenoh_core::{Resolvable, Wait};
 #[cfg(feature = "internal")]
 use zenoh_keyexpr::OwnedKeyExpr;
+#[cfg(feature = "transport_tls")]
+use zenoh_link::ProgrammaticTlsConfig;
 use zenoh_result::ZResult;
 use zenoh_runtime::ZRuntime;
 #[cfg(feature = "shared-memory")]
 use zenoh_shm::api::client_storage::ShmClientStorage;
 
-use crate::api::session::Session;
 #[cfg(feature = "internal")]
 use crate::net::runtime::DynamicRuntime;
+use crate::{api::session::Session, link::LinkFrameAuthorizer};
 #[cfg(feature = "unstable")]
 use crate::{api::timestamp_stack::GetTimestampCallback, timestamp_stack::TimestampContext};
 
@@ -54,6 +55,9 @@ where
     <TryIntoConfig as std::convert::TryInto<crate::config::Config>>::Error: std::fmt::Debug,
 {
     config: TryIntoConfig,
+    #[cfg(feature = "transport_tls")]
+    programmatic_tls: Option<ProgrammaticTlsConfig>,
+    link_authorizer: Option<Arc<dyn LinkFrameAuthorizer>>,
     #[cfg(test)]
     pub(crate) observe: Option<tokio::sync::oneshot::Sender<crate::net::runtime::WeakRuntime>>,
     #[cfg(feature = "shared-memory")]
@@ -70,6 +74,12 @@ where
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("OpenBuilder");
         debug.field("config", &"..");
+        #[cfg(feature = "transport_tls")]
+        debug.field("programmatic_tls", &self.programmatic_tls);
+        debug.field(
+            "link_authorizer",
+            &self.link_authorizer.as_ref().map(|_| ".."),
+        );
         #[cfg(feature = "shared-memory")]
         debug.field("shm_clients", &self.shm_clients.as_ref().map(|_| ".."));
         #[cfg(feature = "unstable")]
@@ -89,6 +99,9 @@ where
     pub(crate) fn new(config: TryIntoConfig) -> Self {
         Self {
             config,
+            #[cfg(feature = "transport_tls")]
+            programmatic_tls: None,
+            link_authorizer: None,
             #[cfg(test)]
             observe: None,
             #[cfg(feature = "shared-memory")]
@@ -98,9 +111,28 @@ where
         }
     }
 
+    /// Set the TLS 1.3 policy of this session's `tls/...` listeners and links.
+    ///
+    /// The policy belongs to this session alone. Without it, opening a `tls/...`
+    /// endpoint fails.
+    #[cfg(feature = "transport_tls")]
+    pub fn with_programmatic_tls(mut self, config: ProgrammaticTlsConfig) -> Self {
+        self.programmatic_tls = Some(config);
+        self
+    }
+
+    /// Set the policy that decides which frames received by this session are processed.
+    ///
+    /// Without it, every frame is processed.
+    pub fn with_link_authorizer(mut self, authorizer: Arc<dyn LinkFrameAuthorizer>) -> Self {
+        self.link_authorizer = Some(authorizer);
+        self
+    }
+
     /// Start opening on the SDK executor. Await the handle to receive the Session
     /// or the native error. Keep the handle to request cancellation during startup.
-    /// The builder's original `.await` and `.wait()` interfaces resolve synchronously.
+    /// The builder's original `.await` and `.wait()` interfaces resolve synchronously, and
+    /// therefore panic on a `current_thread` Tokio runtime. This one works on every runtime.
     ///
     /// ```no_run
     /// # async fn example(stop: impl std::future::Future<Output = ()>) -> zenoh::Result<()> {
@@ -136,6 +168,9 @@ where
         Ok(Session::open_owned(
             config,
             request,
+            #[cfg(feature = "transport_tls")]
+            self.programmatic_tls,
+            self.link_authorizer,
             #[cfg(test)]
             self.observe,
             #[cfg(feature = "shared-memory")]
@@ -342,8 +377,6 @@ impl IntoFuture for InitBuilder {
 
 #[cfg(all(test, feature = "transport_tls"))]
 mod startup {
-    #[cfg(unix)]
-    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, process::Command};
     use std::{
         future::IntoFuture,
         io::ErrorKind,
@@ -356,7 +389,10 @@ mod startup {
     use zenoh_core::Wait;
 
     use super::{SessionOpenCancelled, SessionOpening};
-    use crate::{api::session::tls_configuration, net::runtime::WeakRuntime};
+    use crate::{
+        api::session::{open_tls_session, tls_configuration},
+        net::runtime::WeakRuntime,
+    };
 
     const DEADLINE: Duration = Duration::from_secs(8);
 
@@ -398,7 +434,7 @@ mod startup {
         config.insert_json5("scouting/delay", "60000").unwrap();
 
         let (observe, receiver) = oneshot::channel();
-        let mut builder = crate::open(config);
+        let mut builder = open_tls_session(config);
         builder.observe = Some(observe);
         let opening = builder.start();
         let runtime = timeout(DEADLINE, receiver).await.unwrap().unwrap();
@@ -470,7 +506,7 @@ mod startup {
             .endpoints
             .set(vec!["tls/localhost:0".parse().unwrap()])
             .unwrap();
-        let opening = crate::open(config).start();
+        let opening = open_tls_session(config).start();
         timeout(DEADLINE, async {
             while !opening.task.as_ref().unwrap().is_finished() {
                 yield_now().await;
@@ -491,7 +527,7 @@ mod startup {
             .endpoints
             .set(vec![format!("tls/localhost:{port}").parse().unwrap()])
             .unwrap();
-        let peer = crate::open(client).start().await.unwrap();
+        let peer = open_tls_session(client).start().await.unwrap();
         peer.close().await.unwrap();
         session.close().await.unwrap();
     }
@@ -499,7 +535,7 @@ mod startup {
     #[tokio::test(flavor = "current_thread")]
     async fn dropping_unclaimed_success_runs_close_on_sdk_executor() {
         let (observe, receiver) = oneshot::channel();
-        let mut builder = crate::open(listening_config());
+        let mut builder = open_tls_session(listening_config());
         builder.observe = Some(observe);
         let opening = builder.start();
         let runtime = receiver.await.unwrap();
@@ -533,7 +569,7 @@ mod startup {
     #[tokio::test(flavor = "current_thread")]
     async fn dropping_a_live_session_releases_its_listener() {
         let (observe, receiver) = oneshot::channel();
-        let mut builder = crate::open(listening_config());
+        let mut builder = open_tls_session(listening_config());
         builder.observe = Some(observe);
         let session = builder.start().await.unwrap();
         let runtime = receiver.await.unwrap();
@@ -567,9 +603,9 @@ mod startup {
             }
         }
         for result in [
-            crate::open(Refused).wait(),
-            crate::open(Refused).into_future().await,
-            crate::open(Refused).start().await,
+            open_tls_session(Refused).wait(),
+            open_tls_session(Refused).into_future().await,
+            open_tls_session(Refused).start().await,
         ] {
             let error = result.unwrap_err();
             assert!(
@@ -579,64 +615,18 @@ mod startup {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
-    async fn cancellation_joins_credential_reader_after_native_timeout() {
-        let fifo = std::env::temp_dir().join(format!(
-            "zenoh-credential-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
-        assert!(made.success());
-        let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut config = tls_configuration();
-        config.set_mode(Some(WhatAmI::Client)).unwrap();
-        config
-            .connect
-            .endpoints
-            .set(vec![format!("tls/{}", peer.local_addr().unwrap())
-                .parse()
-                .unwrap()])
-            .unwrap();
-        config
-            .insert_json5("transport/unicast/open_timeout", "250")
-            .unwrap();
-        config
-            .insert_json5("transport/link/tls/max_credential_file_bytes", "65536")
-            .unwrap();
-        config
-            .insert_json5(
-                "transport/link/tls/connect_private_key",
-                &serde_json::to_string(&fifo).unwrap(),
-            )
-            .unwrap();
-        let mut opening = crate::open(config).start();
-        let writer = timeout(DEADLINE, async {
-            loop {
-                match OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&fifo)
-                {
-                    Ok(writer) => break writer,
-                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => yield_now().await,
-                    Err(error) => panic!("opening credential fixture: {error}"),
-                }
-            }
-        })
-        .await;
-        std::fs::remove_file(&fifo).unwrap();
-        let writer = writer.unwrap();
-        opening.cancel();
-        let waiting = timeout(Duration::from_millis(500), &mut opening).await;
-        drop(writer);
+    async fn tls_listener_without_programmatic_tls_refuses_startup() {
+        let error = timeout(DEADLINE, crate::open(listening_config()).start())
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(
-            waiting.is_err(),
-            "startup completed with an outstanding credential read"
+            error
+                .to_string()
+                .starts_with("Bombay TLS links require programmatic KERI TLS 1.3 configuration"),
+            "{error}"
         );
-        let error = timeout(DEADLINE, opening).await.unwrap().unwrap_err();
-        assert!(error.is::<SessionOpenCancelled>(), "{error}");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -673,7 +663,7 @@ mod startup {
             .insert_json5("transport/unicast/open_timeout", "250")
             .unwrap();
         let (observe, receiver) = oneshot::channel();
-        let mut builder = crate::open(config);
+        let mut builder = open_tls_session(config);
         builder.observe = Some(observe);
         let opening = builder.start();
         let runtime = timeout(DEADLINE, receiver).await.unwrap().unwrap();
@@ -702,12 +692,12 @@ mod startup {
     #[test]
     fn synchronous_wait_and_native_refusal_keep_their_results() {
         let ready: std::future::Ready<zenoh_result::ZResult<crate::Session>> =
-            crate::open(tls_configuration()).into_future();
+            open_tls_session(tls_configuration()).into_future();
         let legacy = zenoh_runtime::ZRuntime::Application
             .block_in_place(ready)
             .unwrap();
         legacy.close().wait().unwrap();
-        let session = crate::open(tls_configuration()).wait().unwrap();
+        let session = open_tls_session(tls_configuration()).wait().unwrap();
         assert!(!session.is_closed());
         session.close().wait().unwrap();
         let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -730,7 +720,7 @@ mod startup {
         config
             .insert_json5("listen/exit_on_failure", "true")
             .unwrap();
-        let error = crate::open(config).wait().unwrap_err();
+        let error = open_tls_session(config).wait().unwrap_err();
         assert!(!error.is::<SessionOpenCancelled>());
         let _rebound = TcpListener::bind(first).unwrap();
         assert!(

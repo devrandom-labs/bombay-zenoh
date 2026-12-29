@@ -22,23 +22,19 @@ license-file = { workspace = true }
 name = "bombay-zenoh-link-tls"
 repository = { workspace = true }
 rust-version = "1.88.0"
-version = "1.11.2"
+version = "1.11.3"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
 async-trait = { workspace = true }
-base64 = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true, features = ["std"] }
-rustls-webpki = { workspace = true }
-secrecy = { workspace = true }
 socket2 = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "sync"] }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
-webpki-roots = { workspace = true }
 x509-parser = { workspace = true }
 zenoh-config = { workspace = true }
 zenoh-core = { workspace = true }
@@ -46,9 +42,6 @@ zenoh-link-commons = { workspace = true, features = ["tls"] }
 zenoh-protocol = { workspace = true }
 zenoh-result = { workspace = true }
 zenoh-runtime = { workspace = true }
-
-[package.metadata.cargo-machete]
-ignored = ["rustls-webpki"]
 
 [lib]
 name = "zenoh_link_tls"
@@ -66,4 +59,4 @@ supported-profile = "tls-only"
 
 [dev-dependencies]
 flume = { workspace = true }
-tempfile = "=3.27.0"
+zenoh-test-tls = { workspace = true }

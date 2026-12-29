@@ -38,13 +38,16 @@ use zenoh_result::ZResult;
 
 use super::face::FaceState;
 pub use super::resource::*;
-use crate::net::{
-    routing::{
-        dispatcher::{face::FaceId, region::RegionMap},
-        hat::{HatTrait, Sources},
-        interceptor::{interceptor_factories, InterceptorFactory},
+use crate::{
+    link::LinkFrameAuthorizer,
+    net::{
+        routing::{
+            dispatcher::{face::FaceId, region::RegionMap},
+            hat::{HatTrait, Sources},
+            interceptor::{interceptor_factories, InterceptorFactory},
+        },
+        runtime::WeakRuntime,
     },
-    runtime::WeakRuntime,
 };
 
 pub(crate) struct RoutingExpr<'a> {
@@ -140,6 +143,7 @@ pub(crate) struct TablesData {
 
     pub(crate) next_interceptor_version: AtomicUsize,
     pub(crate) interceptors: Vec<InterceptorFactory>,
+    link_authorizer: Option<Arc<dyn LinkFrameAuthorizer>>,
 
     pub(crate) faces: HashMap<FaceId, Arc<FaceState>>,
 
@@ -184,6 +188,7 @@ impl TablesData {
         zid: ZenohIdProto,
         hlc: Option<Arc<HLC>>,
         config: &Config,
+        link_authorizer: Option<Arc<dyn LinkFrameAuthorizer>>,
         hat: RegionMap<HatTablesData>,
         #[cfg(feature = "stats")] stats: zenoh_stats::StatsRegistry,
     ) -> ZResult<Self> {
@@ -210,7 +215,8 @@ impl TablesData {
             interests_timeout,
             root_res: Resource::root(),
             closed: false,
-            interceptors: interceptor_factories(config)?,
+            interceptors: interceptor_factories(config, link_authorizer.as_ref())?,
+            link_authorizer,
             next_interceptor_version: AtomicUsize::new(0),
             hats: hat,
             face_counter: 0,
@@ -449,6 +455,7 @@ impl Tables {
     #[inline]
     pub(crate) fn egress_filter(&self, src_face: &FaceState, out_face: &Arc<FaceState>) -> bool {
         src_face.id != out_face.id
+            && src_face.may_relay_to(out_face)
             && (out_face.mcast_group.is_none() || src_face.mcast_group.is_none())
     }
 }
@@ -598,7 +605,8 @@ impl TablesLock {
                 config.stats.filters().iter().map(|k| &*k.key),
             );
         }
-        tables.data.interceptors = interceptor_factories(config)?;
+        tables.data.interceptors =
+            interceptor_factories(config, tables.data.link_authorizer.as_ref())?;
         drop(tables);
         let tables = zread!(self.tables);
         let version = tables

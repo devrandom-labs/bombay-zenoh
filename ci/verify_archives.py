@@ -72,6 +72,7 @@ class ReleaseKind(enum.Enum):
     ENDPOINT_REPROBE_SUCCESSOR = "endpoint-reprobe-successor"
     RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR = "response-final-and-topic-revocation-successor"
     QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR = "query-slot-and-router-close-successor"
+    PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR = "programmatic-tls-and-link-authorizer-successor"
 
 
 RECEIVE_BUDGET_RELEASES = {
@@ -82,6 +83,7 @@ RECEIVE_BUDGET_RELEASES = {
     ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR,
     ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR,
     ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR,
+    ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR,
 }
 CONFIGURATION_RELEASES = {ReleaseKind.CONFIGURATION_SUCCESSOR} | RECEIVE_BUDGET_RELEASES
 TLS_INGRESS_RELEASES = {ReleaseKind.TLS_INGRESS_SUCCESSOR} | RECEIVE_BUDGET_RELEASES
@@ -141,6 +143,13 @@ def identity(owner):
 
 
 def published_dependencies(release_kind):
+    if release_kind is ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR:
+        return {
+            "zenoh-config": "f3ba825eabb6fa1b5364dad64570575e43287448e7c9868faf0cc4f907ca4fc2",
+            "zenoh-plugin-trait": "85dc331f26153e2b4145749839905c122c006e3a444c89946f83a083a57f4eea",
+            "validated_struct": PUBLISHED_DEPENDENCIES["validated_struct"],
+            "validated_struct_macros": PUBLISHED_DEPENDENCIES["validated_struct_macros"],
+        }
     if release_kind is ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR:
         return published_dependencies(ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR)
     if release_kind is ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR:
@@ -183,6 +192,10 @@ def published_dependencies(release_kind):
 
 
 def published_revision(owner, release_kind):
+    if release_kind is ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR:
+        if owner in {"zenoh-config", "zenoh-plugin-trait"}:
+            return "ffa085bb1797be35db441b49625f12803b33a41b"
+        return PUBLISHED_REVISION
     if release_kind is ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR:
         return published_revision(owner, ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR)
     if release_kind is ReleaseKind.RESPONSE_FINAL_AND_TOPIC_REVOCATION_SUCCESSOR:
@@ -212,7 +225,8 @@ def published_revision(owner, release_kind):
 def published_owners(release_kind):
     if release_kind in {ReleaseKind.MATCHING_SUCCESSOR, ReleaseKind.ENDPOINT_REPROBE_SUCCESSOR}:
         return set(EDGES) - {"zenoh"}
-    if release_kind is ReleaseKind.TLS_LISTENER_SUCCESSOR:
+    if release_kind in {ReleaseKind.TLS_LISTENER_SUCCESSOR,
+                        ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR}:
         return set(EDGES) - TLS_SECURITY_CANDIDATES
     if release_kind is ReleaseKind.TLS_TRANSMIT_SUCCESSOR:
         return set(EDGES) - TLS_TRANSMIT_CANDIDATES
@@ -230,6 +244,11 @@ def published_owners(release_kind):
 
 
 def version(owner, release_kind=ReleaseKind.INITIAL_COHORT):
+    if release_kind is ReleaseKind.PROGRAMMATIC_TLS_AND_LINK_AUTHORIZER_SUCCESSOR:
+        return {
+            "zenoh-link-commons": "1.10.4", "zenoh-link-tls": "1.11.3",
+            "zenoh-link": "1.11.3", "zenoh-transport": "1.10.13", "zenoh": "1.14.0",
+        }.get(owner) or version(owner, ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR)
     if release_kind is ReleaseKind.QUERY_SLOT_AND_ROUTER_CLOSE_SUCCESSOR:
         return {
             "zenoh-config": "1.10.7", "zenoh-plugin-trait": "1.10.7",

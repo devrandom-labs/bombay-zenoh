@@ -192,7 +192,7 @@ impl TransportUnicastLowlatency {
         let c_transport = self.clone();
         let rx_task = async move {
             let guard = zasyncread!(c_transport.link);
-            let link_rx = guard.as_ref().unwrap().rx();
+            let link_rx = guard.as_ref().ok_or_else(|| zerror!("No link"))?.rx();
             drop(guard);
             #[cfg(feature = "stats")]
             let stats = c_transport.link_stats.get().unwrap();

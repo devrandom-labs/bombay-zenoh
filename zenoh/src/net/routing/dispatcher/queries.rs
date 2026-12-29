@@ -574,6 +574,9 @@ pub(crate) fn route_send_response(
                 .get(&msg.rid)
                 .map(|(q, _)| q.as_ref().clone())
             {
+                Some(query) if !face.may_relay_to(&query.src_face) => {
+                    tracing::debug!("{}:{} Refused to relay a federated reply", face, msg.rid);
+                }
                 Some(query) => {
                     if let Some(expr) = expr {
                         // TODO: consider to optimize keyexpr for 2.0 ?

@@ -32,7 +32,8 @@ use crate::net::routing::{
     dispatcher::{
         face::InterestState,
         interests::{
-            CurrentInterest, CurrentInterestCleanup, PendingCurrentInterest, RemoteInterest,
+            retire_local_interests, CurrentInterest, CurrentInterestCleanup,
+            PendingCurrentInterest, RemoteInterest,
         },
         local_resources::LocalResourceInfoTrait,
         region::RegionMap,
@@ -218,36 +219,14 @@ impl HatInterestTrait for Hat {
         debug_assert!(self.region().bound().is_north());
         debug_assert!(ctx.src_face.region.bound().is_south());
 
-        if let Some(dst_face) = self
+        for dst_face in self
             .owned_faces_mut(ctx.tables)
-            .find(|f| f.remote_bound.is_south())
-            .map(get_mut_unchecked)
+            .filter(|f| f.remote_bound.is_south())
         {
-            dst_face.local_interests.retain(|id, local_interest| {
-                if local_interest == remote_interest {
-                    dst_face.primitives.send_interest(RoutingContext::with_expr(
-                        &mut Interest {
-                            id: *id,
-                            mode: InterestMode::Final,
-                            // NOTE: InterestMode::Final options are undefined in the current protocol specification,
-                            // they are initialized here for internal use by local egress interceptors.
-                            options: remote_interest.options,
-                            wire_expr: None,
-                            ext_qos: interest::ext::QoSType::INTEREST,
-                            ext_tstamp: None,
-                            ext_nodeid: interest::ext::NodeIdType::DEFAULT,
-                        },
-                        local_interest
-                            .res
-                            .as_ref()
-                            .map(|res| res.expr().to_string())
-                            .unwrap_or_default(),
-                    ));
-                    return false;
-                }
-                true
-            });
+            retire_local_interests(get_mut_unchecked(dst_face), remote_interest);
         }
+
+        self.disable_all_routes(ctx.tables);
     }
 
     #[tracing::instrument(level = "debug", skip(ctx), ret)]
@@ -261,12 +240,6 @@ impl HatInterestTrait for Hat {
         debug_assert!(self.owns(ctx.src_face));
         debug_assert!(self.region().bound().is_north());
         debug_assert!(ctx.src_face.region.bound().is_north());
-        // NOTE(regions): the reverse implication doesn't hold: peer regions may exchange interests
-        // while initial interests are unfinalized.
-        debug_assert_implies!(
-            interest_id == INITIAL_INTEREST_ID,
-            ctx.src_face.remote_bound.is_north()
-        );
 
         let has_local_interest = get_mut_unchecked(ctx.src_face)
             .local_interests
@@ -276,7 +249,7 @@ impl HatInterestTrait for Hat {
 
         if interest_id == INITIAL_INTEREST_ID {
             if !has_local_interest {
-                bug!("Unknown initial interest");
+                tracing::error!("Unknown initial interest");
                 return Noop;
             }
 
@@ -359,8 +332,12 @@ impl HatInterestTrait for Hat {
         other_matches: HashMap<Arc<Resource>, SubscriberInfo>,
     ) {
         debug_assert!(self.owns(ctx.src_face));
-        debug_assert!(ctx.src_face.region.bound().is_south());
         debug_assert_ne!(msg.mode, InterestMode::Final);
+
+        if ctx.src_face.region.bound().is_north() {
+            tracing::debug!(src = %ctx.src_face, "North-bound peers get every declaration unasked");
+            return;
+        }
 
         let mut matches = other_matches.into_keys();
 
@@ -456,8 +433,12 @@ impl HatInterestTrait for Hat {
         other_matches: HashMap<Arc<Resource>, QueryableInfoType>,
     ) {
         debug_assert!(self.owns(ctx.src_face));
-        debug_assert!(ctx.src_face.region.bound().is_south());
         debug_assert_ne!(msg.mode, InterestMode::Final);
+
+        if ctx.src_face.region.bound().is_north() {
+            tracing::debug!(src = %ctx.src_face, "North-bound peers get every declaration unasked");
+            return;
+        }
 
         // NOTE(regions): we don't propagate the regions's entities in peer-to-peer mode
         let matches = other_matches;
@@ -693,7 +674,6 @@ impl HatInterestTrait for Hat {
         ctx: DispatcherContext,
         msg: &Interest,
     ) -> Option<RemoteInterest> {
-        debug_assert!(!self.region().bound().is_north());
         debug_assert!(self.owns(ctx.src_face));
 
         let Some(remote_interest) = self

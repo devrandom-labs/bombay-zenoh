@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rand::Rng;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::timeout};
 use zenoh_buffers::{reader::HasReader, writer::HasWriter, ZSlice};
 use zenoh_codec::{RCodec, WCodec, Zenoh080};
 use zenoh_core::{zasynclock, zcondfeat, zerror};
@@ -39,7 +39,9 @@ use crate::common::shm::interop::LinkShmHandoffConfig;
 use crate::{
     common::batch::BatchConfig,
     unicast::{
-        establishment::{compute_sn, ext, AcceptFsm, Cookie, Zenoh080Cookie},
+        establishment::{
+            compute_sn, ext, is_valid_initial_sn, may_act_as, AcceptFsm, Cookie, Zenoh080Cookie,
+        },
         link::{
             LinkUnicastWithOpenAck, TransportLinkUnicast, TransportLinkUnicastConfig,
             TransportLinkUnicastDirection,
@@ -190,6 +192,20 @@ impl<'a, 'b: 'a> AcceptFsm for &'a mut AcceptLink<'b> {
                 init_syn.version,
                 init_syn.zid,
             );
+            return Err((e.into(), Some(close::reason::INVALID)));
+        }
+
+        // The peer may not claim a wider role than its link identity proves
+        let identity = self.link.link.get_auth_id().keri_identity();
+        if !may_act_as(identity, init_syn.whatami) {
+            let e = zerror!(
+                "Rejecting InitSyn on {} from {}: {:?} may not act as {}",
+                self.link,
+                init_syn.zid,
+                identity,
+                init_syn.whatami,
+            );
+            tracing::warn!("{}", e);
             return Err((e.into(), Some(close::reason::INVALID)));
         }
 
@@ -508,6 +524,16 @@ impl<'a, 'b: 'a> AcceptFsm for &'a mut AcceptLink<'b> {
         // Verify that the cookie is the one we sent
         if input.cookie_nonce != cookie.nonce {
             let e = zerror!("Rejecting OpenSyn on: {}. Unknown cookie.", self.link);
+            return Err((e.into(), Some(close::reason::INVALID)));
+        }
+
+        // Reject a sequence number that the transport could not be initialized with
+        if !is_valid_initial_sn(open_syn.initial_sn, cookie.resolution) {
+            let e = zerror!(
+                "Rejecting OpenSyn on {}: initial SN {} exceeds the negotiated resolution",
+                self.link,
+                open_syn.initial_sn,
+            );
             return Err((e.into(), Some(close::reason::INVALID)));
         }
 
@@ -875,6 +901,7 @@ pub(crate) async fn accept_link(link: LinkUnicast, manager: &TransportManager) -
         auth_id: osyn_out.other_auth_id,
         patch: state.transport.ext_patch.get(),
         region_name: state.transport.ext_region_name.other_region_name(),
+        identity: link_unicast.link.get_auth_id().keri_identity().cloned(),
     };
 
     let a_config = TransportLinkUnicastConfig {
@@ -929,14 +956,19 @@ pub(crate) async fn accept_link(link: LinkUnicast, manager: &TransportManager) -
     let s_best_effort = best_effort_link.as_ref().map(|l| format!("{l:?}"));
 
     let a_link = LinkUnicastWithOpenAck::new(a_link, Some(oack_out.open_ack), best_effort_link);
-    let _transport = manager
-        .init_transport_unicast(
+    // The peer gives up after the open timeout, so a slower setup would only leave a transport
+    // that nobody uses.
+    timeout(
+        manager.config.unicast.open_timeout,
+        manager.init_transport_unicast(
             config,
             a_link,
             osyn_out.other_initial_sn,
             osyn_out.other_lease,
-        )
-        .await?;
+        ),
+    )
+    .await
+    .map_err(|e| zerror!(e => "Setup of the transport with {} timed out", osyn_out.other_zid))??;
 
     tracing::debug!(
         "New transport link accepted from {} to {}: {} {}",

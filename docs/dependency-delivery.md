@@ -8,13 +8,12 @@ checksums are recorded in [configuration source custody](../dependencies/configu
 Original copyright notices and dual-license texts remain unchanged, including
 inherited whitespace in the copied license files.
 
-The controlled correction retains the existing certificate verifier, with an
-explicit option to exclude public roots and a private deterministic root-store
-inspection seam. The configuration generator moves nested fields with standard
+The controlled correction removes certificate authority roots and PEM credentials:
+each session supplies its own TLS 1.3 configurations, certificate verifiers and peer
+identity check. The configuration generator moves nested fields with standard
 Rust and Syn APIs instead of its original unsafe replacement; its existing
 initializer now uses field shorthand. Standard Cargo aliases retain the original
-Rust library names. No replacement verifier, codec, actor model or runtime was
-introduced. Supported Cargo options and the application deployment obligations
+Rust library names. No verifier, codec, actor model or runtime was introduced. Supported Cargo options and the application deployment obligations
 are described in the [supported profile](../zenoh/README.md).
 
 ## Verification contract
@@ -31,8 +30,8 @@ nix develop .#miri -c cargo miri test --locked -p bombay-validated-struct-macros
 
 The required GitHub check is **Controlled TLS dependencies**. It exercises:
 
-- Seven deterministic certificate-root selection tests in debug and optimized builds.
-- The actual configured-only mutual-TLS owning connection/retirement test in both builds.
+- Programmatic TLS 1.3 link tests in debug and optimized builds.
+- The actual mutual-TLS owning connection/retirement test in both builds.
 - The generator's real shared syntax implementation and its Miri integration target.
 - Strict library checks for all nine owners, the retained maintainer feature combinations,
   the affected transport test, and a separate public consumer in both builds.
@@ -164,6 +163,16 @@ both validated-struct `2.2.0` packages use their verified published archives.
 `query-slot-and-router-close-cohort` tests the extracted SDK with the five audited
 dependency candidates, including query capacity after the final response and a link
 that closes after its runtime.
+
+## Programmatic TLS and link authorizer successor
+
+`programmatic-tls-and-link-authorizer-successor` verifies link commons `1.10.4`,
+TLS link and link `1.11.3`, transport `1.10.13`, and SDK `1.14.0` in dependency
+order. Config and plugin trait `1.10.7` and both validated-struct `2.2.0`
+packages use their verified published archives.
+`programmatic-tls-and-link-authorizer-cohort` tests the extracted SDK with the
+four audited dependency candidates, per-session programmatic TLS 1.3 peer
+identities, inbound link frame authorization, and the immutable Config corpus.
 
 ## Review, merge and publication
 

@@ -123,11 +123,20 @@ publications to a directly connected peer, and
 are `1.10.6`, TLS link and link are `1.11.1`, and transport is `1.10.11`.
 Link commons stays at `1.10.3`.
 
-Candidate SDK `1.13.1` returns the `queries_max_retained` capacity of an ended
+Published SDK `1.13.1` returns the `queries_max_retained` capacity of an ended
 query without waiting for its timeout task. A unicast transport reports its close
 once, and a link that closes after its runtime leaves the released routing tables
 alone. Config and plugin trait are `1.10.7`, TLS link and link are `1.11.2`, and
 transport is `1.10.12`. Link commons stays at `1.10.3`.
+
+Candidate SDK `1.14.0` replaces PEM credentials and certificate authority roots
+with a TLS 1.3 policy supplied per session. `OpenBuilder::with_programmatic_tls`
+sets it, and links then carry the peer's `VerifiedLinkIdentity`.
+`OpenBuilder::with_link_authorizer` judges each inbound declaration, publication,
+query and reply against that identity. `Session::bound_locators` returns the
+addresses a session listens on, including ports assigned by the system. Link
+commons is `1.10.4`, TLS link and link are `1.11.3`, and transport is `1.10.13`.
+Config and plugin trait stay at `1.10.7`.
 
 Maintainers run both pinned profiles:
 
@@ -148,9 +157,10 @@ transports, SHM, compression, multiple links, separate password/RSA authenticati
 plugins, statistics and additional task tracing are excluded Cargo options.
 Retained `internal`, `internal_config`, `unstable` and `test` flags are maintainer
 interfaces, available to Cargo consumers but unsupported for ordinary applications.
-The corrected TLS client can explicitly exclude public certificate roots;
-Bombay additionally requires mutual TLS, configured deployment roots and explicit
-addresses. Those deployment requirements are not implied by enabling TLS alone.
+TLS links trust no certificate authority. Each session supplies its own mutual
+TLS 1.3 configurations and peer identity check through
+`zenoh::open(config).with_programmatic_tls(..)`; a TLS endpoint without them is
+refused. Bombay additionally requires explicit addresses.
 
 Current supported-profile guidance is in `zenoh/README.md`.
 Internal-owner READMEs identify their controlled package and link this profile.

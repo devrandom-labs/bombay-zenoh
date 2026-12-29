@@ -24,15 +24,12 @@ use nonempty_collections::NEVec;
 use zenoh_link::LinkAuthId;
 
 mod authorization;
-use std::{
-    any::Any,
-    sync::{
-        atomic::{AtomicPtr, Ordering},
-        Arc,
-    },
-};
+use std::{any::Any, sync::Arc};
 
 use arc_swap::ArcSwapOption;
+
+mod link_authorizer;
+use link_authorizer::LinkAuthorizerFactory;
 
 mod low_pass;
 use low_pass::low_pass_interceptor_factories;
@@ -45,6 +42,7 @@ use zenoh_transport::{multicast::TransportMulticast, unicast::TransportUnicast};
 pub mod downsampling;
 use crate::{
     key_expr::KeyExpr,
+    link::LinkFrameAuthorizer,
     net::routing::{
         dispatcher::face::Face, interceptor::downsampling::downsampling_interceptor_factories,
     },
@@ -81,7 +79,7 @@ pub(crate) struct InterceptorLinkWrapper(pub(crate) InterceptorLink);
 impl From<&LinkAuthId> for InterceptorLinkWrapper {
     fn from(value: &LinkAuthId) -> Self {
         match value {
-            LinkAuthId::Tls(_) => Self(InterceptorLink::Tls),
+            LinkAuthId::Tls(_) | LinkAuthId::KeriTls(_) => Self(InterceptorLink::Tls),
             LinkAuthId::Quic(_) => Self(InterceptorLink::Quic),
             LinkAuthId::Tcp => Self(InterceptorLink::Tcp),
             LinkAuthId::Udp => Self(InterceptorLink::Udp),
@@ -127,8 +125,15 @@ pub(crate) trait InterceptorFactoryTrait {
 
 pub(crate) type InterceptorFactory = Box<dyn InterceptorFactoryTrait + Send + Sync>;
 
-pub(crate) fn interceptor_factories(config: &Config) -> ZResult<Vec<InterceptorFactory>> {
+pub(crate) fn interceptor_factories(
+    config: &Config,
+    link_authorizer: Option<&Arc<dyn LinkFrameAuthorizer>>,
+) -> ZResult<Vec<InterceptorFactory>> {
     let mut res: Vec<InterceptorFactory> = vec![];
+    // First, so that a refused frame has no effect on the other interceptors.
+    if let Some(authorizer) = link_authorizer {
+        res.push(Box::new(LinkAuthorizerFactory::new(Arc::clone(authorizer))));
+    }
     // Uncomment to log the interceptors initialisation
     // res.push(Box::new(LoggerInterceptor {}));
     #[cfg(test)]
@@ -213,12 +218,8 @@ impl InterceptorTrait for Option<Arc<InterceptorsChain>> {
     }
 }
 
-// TODO temporary hack waiting for https://github.com/vorner/arc-swap/issues/194
 pub(crate) fn has_interceptor(interceptor: &ArcSwapOption<InterceptorsChain>) -> bool {
-    let atomic_ptr = unsafe {
-        std::mem::transmute::<&ArcSwapOption<InterceptorsChain>, &AtomicPtr<()>>(interceptor)
-    };
-    !atomic_ptr.load(Ordering::Relaxed).is_null()
+    interceptor.load().is_some()
 }
 
 struct ChainContext<'a> {
@@ -257,7 +258,7 @@ impl InterceptorTrait for IngressMsgLogger {
     fn intercept(&self, msg: &mut NetworkMessageMut, ctx: &mut dyn InterceptorContext) -> bool {
         let expr = ctx
             .get_cache(msg)
-            .and_then(|i| i.downcast_ref::<String>().map(|e| e.as_str()))
+            .and_then(|i| i.downcast_ref::<OwnedKeyExpr>().map(|e| e.as_str()))
             .or_else(|| ctx.full_expr(msg));
 
         tracing::debug!(
@@ -283,7 +284,7 @@ impl InterceptorTrait for EgressMsgLogger {
     fn intercept(&self, msg: &mut NetworkMessageMut, ctx: &mut dyn InterceptorContext) -> bool {
         let expr = ctx
             .get_cache(msg)
-            .and_then(|i| i.downcast_ref::<String>().map(|e| e.as_str()))
+            .and_then(|i| i.downcast_ref::<OwnedKeyExpr>().map(|e| e.as_str()))
             .or_else(|| ctx.full_expr(msg));
         tracing::debug!(
             "{} Send {} Expr:{:?}",

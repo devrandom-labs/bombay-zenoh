@@ -374,10 +374,10 @@ impl HatBaseTrait for Hat {
         other_hats: RegionMap<&mut dyn HatTrait>,
     ) -> ZResult<()> {
         if oam.id == OAM_LINKSTATE {
-            debug_assert_implies!(
-                !ctx.src_face.whatami.is_router(),
-                ctx.src_face.remote_bound.is_south()
-            );
+            if !ctx.src_face.whatami.is_router() && ctx.src_face.remote_bound.is_north() {
+                tracing::warn!(src = %ctx.src_face, "Ignoring link state from a non-router (illegal)");
+                return Ok(());
+            }
 
             if let ZExtBody::ZBuf(buf) = mem::take(&mut oam.body) {
                 use zenoh_buffers::reader::HasReader;
@@ -648,7 +648,7 @@ mod retirement {
 
     use super::Hat;
     use crate::{
-        api::session::tls_configuration,
+        api::session::{open_tls_session, tls_configuration},
         net::{
             primitives::Primitives,
             routing::dispatcher::{face::Face, tables::TablesLock},
@@ -678,7 +678,7 @@ mod retirement {
             .endpoints
             .set(vec!["tls/localhost:0".parse().unwrap()])
             .unwrap();
-        let router = crate::open(listening).start().await.unwrap();
+        let router = open_tls_session(listening).start().await.unwrap();
         let runtime = router.runtime().static_runtime().unwrap().clone();
         let address = runtime.get_locators()[0].address().to_string();
         let (_, port) = address.rsplit_once(':').unwrap();
@@ -689,7 +689,7 @@ mod retirement {
             .endpoints
             .set(vec![format!("tls/localhost:{port}").parse().unwrap()])
             .unwrap();
-        let neighbour = crate::open(dialing).start().await.unwrap();
+        let neighbour = open_tls_session(dialing).start().await.unwrap();
         // The router's own subscription outlives the neighbour's link in `router_subs`.
         let _own = router.declare_subscriber("close/own").await.unwrap();
         let _remote = neighbour.declare_subscriber("close/race").await.unwrap();
@@ -737,7 +737,7 @@ mod retirement {
     async fn queued_recomputation_does_not_retain_closed_router_tables() {
         let mut config = tls_configuration();
         config.set_mode(Some(WhatAmI::Router)).unwrap();
-        let session = crate::open(config).start().await.unwrap();
+        let session = open_tls_session(config).start().await.unwrap();
         let tables = session
             .runtime()
             .static_runtime()

@@ -29,6 +29,8 @@ use zenoh_protocol::{
 };
 use zenoh_result::ZResult;
 
+use crate::tls::VerifiedLinkIdentity;
+
 pub type LinkManagerUnicast = Arc<dyn LinkManagerUnicastTrait>;
 #[async_trait]
 pub trait LinkManagerUnicastTrait: Send + Sync {
@@ -164,6 +166,8 @@ pub fn get_ip_interface_names(addr: &SocketAddr) -> Vec<String> {
 #[derive(Clone, Debug, Serialize, Hash, PartialEq, Eq)]
 pub enum LinkAuthId {
     Tls(Option<String>),
+    /// The KERI identity proved by the peer of a programmatic TLS 1.3 link.
+    KeriTls(VerifiedLinkIdentity),
     Quic(Option<String>),
     Tcp,
     Udp,
@@ -179,6 +183,7 @@ impl LinkAuthId {
         match &self {
             LinkAuthId::Tls(n) => n.as_ref().map(|s| s.as_ref()),
             LinkAuthId::Quic(n) => n.as_ref().map(|s| s.as_ref()),
+            LinkAuthId::KeriTls(_) => None,
             LinkAuthId::Tcp => None,
             LinkAuthId::Udp => None,
             LinkAuthId::Serial => None,
@@ -186,6 +191,22 @@ impl LinkAuthId {
             LinkAuthId::UnixsockStream => None,
             LinkAuthId::Vsock => None,
             LinkAuthId::Ws => None,
+        }
+    }
+
+    /// The KERI identity the remote peer proved on this link, if any.
+    pub fn keri_identity(&self) -> Option<&VerifiedLinkIdentity> {
+        match self {
+            LinkAuthId::KeriTls(identity) => Some(identity),
+            LinkAuthId::Tls(_)
+            | LinkAuthId::Quic(_)
+            | LinkAuthId::Tcp
+            | LinkAuthId::Udp
+            | LinkAuthId::Serial
+            | LinkAuthId::Unixpipe
+            | LinkAuthId::UnixsockStream
+            | LinkAuthId::Vsock
+            | LinkAuthId::Ws => None,
         }
     }
 }

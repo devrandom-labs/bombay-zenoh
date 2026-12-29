@@ -32,6 +32,7 @@ use zenoh_config::Config;
 
 #[cfg(all(feature = "transport_tls", feature = "unstable"))]
 use crate::{
+    api::session::open_tls_session,
     handlers::FifoChannelHandler,
     matching::{MatchingListener, MatchingStatus},
     Session,
@@ -43,7 +44,7 @@ async fn listen(mut config: Config) -> (Session, String) {
     config
         .insert_json5("listen/endpoints", r#"["tls/localhost:0"]"#)
         .unwrap();
-    let session = crate::open(config).await.unwrap();
+    let session = open_tls_session(config).await.unwrap();
     let locators = session.runtime().static_runtime().unwrap().get_locators();
     let locator = locators.first().unwrap().to_string();
     let endpoint = format!("tls/localhost:{}", locator.rsplit(':').next().unwrap());
@@ -56,7 +57,7 @@ async fn connect(mut config: Config, endpoint: &str) -> Session {
     config
         .insert_json5("connect/endpoints", &format!(r#"["{endpoint}"]"#))
         .unwrap();
-    crate::open(config).await.unwrap()
+    open_tls_session(config).await.unwrap()
 }
 
 #[cfg(all(feature = "transport_tls", feature = "unstable"))]

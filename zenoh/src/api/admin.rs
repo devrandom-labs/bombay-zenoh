@@ -19,7 +19,7 @@ use std::{
 use zenoh_config::{WhatAmI, ZenohId};
 use zenoh_core::Wait;
 use zenoh_keyexpr::{keyexpr, OwnedKeyExpr};
-use zenoh_link::Locator;
+use zenoh_link::{Locator, VerifiedLinkIdentity};
 use zenoh_macros::ke;
 use zenoh_protocol::core::{CongestionControl, Reliability};
 
@@ -115,6 +115,8 @@ struct LinkJson {
     interfaces: Vec<String>,
     auth_identifier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    keri_identity: Option<VerifiedLinkIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     priorities: Option<PrioritiesJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reliability: Option<Reliability>,
@@ -130,6 +132,7 @@ impl From<Link> for LinkJson {
             is_streamed: link.is_streamed,
             interfaces: link.interfaces,
             auth_identifier: link.auth_identifier,
+            keri_identity: link.keri_identity,
             priorities: link.priorities.map(PrioritiesJson::from),
             reliability: link.reliability,
         }

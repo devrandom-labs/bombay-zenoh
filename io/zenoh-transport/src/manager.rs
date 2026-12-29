@@ -26,6 +26,8 @@ use rand::{RngCore, SeedableRng};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use zenoh_config::{ExpandedConfig, LinkRxConf, QueueAllocConf, QueueConf, QueueSizeConf};
 use zenoh_crypto::{BlockCipher, PseudoRng};
+#[cfg(feature = "transport_tls")]
+use zenoh_link::ProgrammaticTlsConfig;
 use zenoh_link::{LinkKind, NewLinkChannelSender};
 use zenoh_protocol::{
     core::{
@@ -265,6 +267,8 @@ pub struct TransportManagerParams {
     unicast_buffer_limit: Option<NonZeroU32>,
     #[cfg(feature = "transport_tls")]
     tls_connection_limit: Option<NonZeroUsize>,
+    #[cfg(feature = "transport_tls")]
+    programmatic_tls: Option<ProgrammaticTlsConfig>,
 }
 
 impl fmt::Debug for TransportManagerParams {
@@ -293,6 +297,8 @@ pub struct TransportManagerBuilder {
     link_rx_buffer_size: usize,
     unicast_buffer_limit: Option<NonZeroU32>,
     tls_connection_limit: Option<NonZeroUsize>,
+    #[cfg(feature = "transport_tls")]
+    programmatic_tls: Option<ProgrammaticTlsConfig>,
     unicast: TransportManagerBuilderUnicast,
     multicast: TransportManagerBuilderMulticast,
     link_configs: HashMap<LinkKind, String>, // (protocol, config)
@@ -454,6 +460,15 @@ impl TransportManagerBuilder {
 
     pub fn region_name(mut self, region_name: Option<RegionName>) -> Self {
         self.region_name = region_name;
+        self
+    }
+
+    /// The TLS 1.3 policy of every `tls/...` listener and link of this manager.
+    ///
+    /// Without it, opening a `tls/...` endpoint fails.
+    #[cfg(feature = "transport_tls")]
+    pub fn programmatic_tls(mut self, programmatic_tls: Option<ProgrammaticTlsConfig>) -> Self {
+        self.programmatic_tls = programmatic_tls;
         self
     }
 
@@ -634,6 +649,8 @@ impl TransportManagerBuilder {
             unicast_buffer_limit: self.unicast_buffer_limit,
             #[cfg(feature = "transport_tls")]
             tls_connection_limit: self.tls_connection_limit,
+            #[cfg(feature = "transport_tls")]
+            programmatic_tls: self.programmatic_tls,
         };
 
         Ok(TransportManager::new(
@@ -682,6 +699,8 @@ impl Default for TransportManagerBuilder {
             link_rx_buffer_size: *link_rx.buffer_size(),
             unicast_buffer_limit: *link_rx.unicast_buffer_limit(),
             tls_connection_limit: None,
+            #[cfg(feature = "transport_tls")]
+            programmatic_tls: None,
             link_configs: HashMap::new(),
             unicast: TransportManagerBuilderUnicast::default(),
             multicast: TransportManagerBuilderMulticast::default(),
@@ -704,6 +723,8 @@ pub struct TransportManager {
     pub(crate) unicast_receive: Option<Arc<ReceiveBudget>>,
     #[cfg(feature = "transport_tls")]
     pub(crate) tls_connections: Option<Arc<Semaphore>>,
+    #[cfg(feature = "transport_tls")]
+    pub(crate) programmatic_tls: Option<ProgrammaticTlsConfig>,
     pub(crate) blocking_tasks: tokio_util::task::TaskTracker,
     pub(crate) prng: Arc<AsyncMutex<PseudoRng>>,
     pub(crate) cipher: Arc<BlockCipher>,
@@ -772,6 +793,8 @@ impl TransportManager {
             tls_connections: params
                 .tls_connection_limit
                 .map(|limit| Arc::new(Semaphore::new(limit.get()))),
+            #[cfg(feature = "transport_tls")]
+            programmatic_tls: params.programmatic_tls,
             blocking_tasks: {
                 let tasks = tokio_util::task::TaskTracker::new();
                 tasks.close();

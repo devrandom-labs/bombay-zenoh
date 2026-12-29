@@ -21,8 +21,6 @@ use std::{
 
 use futures::{prelude::*, stream::FuturesUnordered};
 use socket2::{Domain, Socket, Type};
-#[cfg(feature = "unstable")]
-use tokio::net::TcpStream;
 use tokio::{
     net::UdpSocket,
     sync::{futures::Notified, Mutex, Notify},
@@ -436,11 +434,11 @@ impl Runtime {
     }
 
     async fn connect_peers_single_link(&self, peers: &[EndPoints]) -> ZResult<()> {
-        let mut success_flag = false;
+        // The endpoints of all groups are retried together, so that one that does not answer
+        // can not keep the next ones from being tried.
+        let mut peers_to_retry = Vec::new();
         for peer_group in peers {
             Self::warn_if_oneof(peer_group);
-            // try to connect to each peer in the group
-            let mut peers_to_retry = Vec::new();
             for peer in peer_group.as_vec() {
                 self.ensure_starting()?;
                 let endpoint = peer.clone();
@@ -454,35 +452,24 @@ impl Runtime {
                     );
                     // try to connect directly when there is no timeout configuration
                     if self.peer_connector(endpoint).await.is_ok() {
-                        success_flag = true;
+                        return Ok(());
                     }
                 } else {
                     peers_to_retry.push(endpoint);
                 }
             }
-            // sequentially try to connect to one of the remaining peers
-            // respecting connection retry delays
-            if self
-                .peers_connector_retry(peers_to_retry, false)
-                .await
-                .is_ok()
-            {
-                success_flag = true;
-            }
-            // any endpoint in the group is available, it's marked as success and break
-            if success_flag {
-                break;
-            }
         }
 
-        // return error if none of them succeeded
-        if success_flag {
-            Ok(())
-        } else {
-            let e = zerror!("Unable to connect to any of {:?}! ", peers);
-            tracing::warn!("{}", &e);
-            Err(e.into())
-        }
+        // sequentially try to connect to one of the remaining peers
+        // respecting connection retry delays
+        self.peers_connector_retry(peers_to_retry, true)
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                let e = zerror!(e => "Unable to connect to any of {:?}! ", peers);
+                tracing::warn!("{}", &e);
+                e.into()
+            })
     }
 
     async fn connect_peers_multiply_links(&self, peers: &[EndPoints]) -> ZResult<()> {
@@ -1459,34 +1446,47 @@ impl Runtime {
         if zread!(session.endpoints).is_empty() {
             return;
         }
-        let endpoints = session
-            .runtime
-            .state
-            .config
-            .lock()
-            .connect()
-            .endpoints()
-            .get(session.runtime.state.whatami)
-            .unwrap_or(&vec![])
-            .clone();
-        let mut peers = vec![];
-        for peer in endpoints {
-            peers.extend(peer.flatten());
+        if session.runtime.whatami() == WhatAmI::Client {
+            session.runtime.restart_client_reconnect();
+            return;
         }
 
-        if session.runtime.whatami() != WhatAmI::Client {
-            let endpoints = std::mem::take(zwrite!(session.endpoints).deref_mut());
-            peers.retain(|p| endpoints.contains(p));
-        }
-
+        let endpoints = std::mem::take(zwrite!(session.endpoints).deref_mut());
+        let mut peers = session.runtime.configured_connect_endpoints();
+        peers.retain(|p| endpoints.contains(p));
         if !peers.is_empty() {
             let runtime = session.runtime.clone();
-            session.runtime.spawn(async move {
-                runtime
-                    .peers_connector_retry(peers, runtime.whatami() == WhatAmI::Client)
-                    .await
-            });
+            session
+                .runtime
+                .spawn(async move { runtime.peers_connector_retry(peers, false).await });
         }
+    }
+
+    fn configured_connect_endpoints(&self) -> Vec<EndPoint> {
+        let guard = self.state.config.lock();
+        guard
+            .connect()
+            .endpoints()
+            .get(self.state.whatami)
+            .into_iter()
+            .flatten()
+            .flat_map(|group| group.clone().flatten())
+            .collect()
+    }
+
+    /// Connects a client in the background to the first configured endpoint that answers.
+    fn restart_client_reconnect(&self) {
+        let peers = self.configured_connect_endpoints();
+        let turn = self.get_cancellation_token().child_token();
+        std::mem::replace(&mut *zlock!(self.state.client_reconnect), turn.clone()).cancel();
+        if peers.is_empty() {
+            return;
+        }
+        let runtime = self.clone();
+        self.spawn(async move {
+            turn.run_until_cancelled(runtime.peers_connector_retry(peers, true))
+                .await
+        });
     }
 
     pub(super) fn closed_link(session: &RuntimeSession, endpoint: EndPoint) {
@@ -1544,6 +1544,10 @@ impl Runtime {
     }
 }
 
+/// The least time that a connection to an endpoint may take after its probe succeeded.
+#[cfg(feature = "unstable")]
+const MIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Result of probing configured priority connect endpoints on a live session.
 #[cfg(feature = "unstable")]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1558,20 +1562,6 @@ pub enum EndpointReprobeOutcome {
     },
     /// No higher-priority endpoint was reachable; kept current connectivity unchanged.
     NoPreferredReachable { current: Option<String> },
-}
-
-#[cfg(feature = "unstable")]
-async fn probe_endpoint_reachable(endpoint: &EndPoint, timeout: Duration) -> bool {
-    let protocol = endpoint.protocol().as_str();
-    if matches!(protocol, "tcp" | "tls") {
-        let addr = endpoint.address().as_str();
-        matches!(
-            tokio::time::timeout(timeout, TcpStream::connect(addr)).await,
-            Ok(Ok(_))
-        )
-    } else {
-        true
-    }
 }
 
 #[cfg(feature = "unstable")]
@@ -1599,19 +1589,79 @@ fn read_runtime_session_endpoints(
 
 #[cfg(feature = "unstable")]
 impl Runtime {
-    fn configured_connect_endpoints(&self) -> Vec<EndPoint> {
-        let guard = self.state.config.lock();
-        let groups = guard
-            .connect()
-            .endpoints()
-            .get(self.state.whatami)
-            .cloned()
-            .unwrap_or_default();
-        let mut flat = Vec::new();
-        for group in groups {
-            flat.extend(group.flatten());
+    /// Runs `switch` to its end even if the caller stops waiting for it, because a client has no
+    /// link in the middle of a switch.
+    async fn run_endpoint_switch<T: Send + 'static>(
+        &self,
+        switch: impl Future<Output = ZResult<T>> + Send + 'static,
+    ) -> ZResult<T> {
+        let runtime = self.clone();
+        self.spawn(async move {
+            let closing = runtime.get_cancellation_token();
+            closing
+                .run_until_cancelled(async {
+                    let _turn = runtime.state.endpoint_switch.lock().await;
+                    switch.await
+                })
+                .await
+                .unwrap_or_else(|| bail!("Session is closed"))
+        })
+        .await?
+    }
+
+    async fn probe_endpoint(&self, endpoint: &EndPoint, timeout: Duration) -> bool {
+        matches!(
+            tokio::time::timeout(timeout, self.manager().probe_unicast(endpoint.clone())).await,
+            Ok(Ok(()))
+        )
+    }
+
+    async fn connect_endpoint(&self, endpoint: &EndPoint, timeout: Duration) -> bool {
+        matches!(
+            tokio::time::timeout(timeout, self.peer_connector(endpoint.clone())).await,
+            Ok(Ok(()))
+        )
+    }
+
+    /// Returns the endpoint of a live link, preferably the first one of `endpoints`.
+    async fn live_endpoint(&self, endpoints: &[EndPoint]) -> Option<EndPoint> {
+        self.manager()
+            .get_transports_unicast()
+            .await
+            .iter()
+            .flat_map(read_runtime_session_endpoints)
+            .min_by_key(|live| {
+                endpoints
+                    .iter()
+                    .position(|configured| configured == live)
+                    .unwrap_or(endpoints.len())
+            })
+    }
+
+    /// Moves a client to `candidate`, or back to where it was if that fails.
+    ///
+    /// A client only accepts one link, so it must close the live one first. If no link can be
+    /// established, the client keeps reconnecting in the background.
+    async fn switch_client_link(&self, candidate: &EndPoint, timeout: Duration) -> bool {
+        let previous = self.live_endpoint(&[]).await;
+        zlock!(self.state.client_reconnect).cancel();
+        for transport in self.manager().get_transports_unicast().await {
+            clear_runtime_session_endpoints(&transport);
+            if let Err(e) = transport.close().await {
+                tracing::debug!("The replaced transport was already closed: {e}");
+            }
         }
-        flat
+        if self.connect_endpoint(candidate, timeout).await {
+            return true;
+        }
+        let restored = match &previous {
+            Some(previous) => self.connect_endpoint(previous, timeout).await,
+            None => false,
+        };
+        if !restored {
+            self.restart_client_reconnect();
+        }
+        false
     }
 
     /// Probe higher-priority configured connect endpoints and switch the live
@@ -1624,78 +1674,59 @@ impl Runtime {
         if self.is_closed() {
             bail!("Session is closed");
         }
+        let runtime = self.clone();
+        self.run_endpoint_switch(async move { runtime.switch_to_preferred(probe_timeout).await })
+            .await
+    }
+
+    async fn switch_to_preferred(
+        &self,
+        probe_timeout: Duration,
+    ) -> ZResult<EndpointReprobeOutcome> {
         let endpoints = self.configured_connect_endpoints();
-        if endpoints.is_empty() {
-            return Ok(EndpointReprobeOutcome::NoPreferredReachable { current: None });
-        }
-        let active_transports = self.manager().get_transports_unicast().await;
-        let mut current_index: Option<usize> = None;
-        let mut current_endpoint: Option<EndPoint> = None;
-        for transport in &active_transports {
-            for ep in read_runtime_session_endpoints(transport) {
-                if let Some(idx) = endpoints.iter().position(|configured| configured == &ep) {
-                    if current_index.is_none_or(|best| idx < best) {
-                        current_index = Some(idx);
-                        current_endpoint = Some(ep);
-                    }
-                }
-            }
-        }
-        if current_index == Some(0) {
+        let current = self.live_endpoint(&endpoints).await;
+        let current_index = current
+            .as_ref()
+            .and_then(|live| endpoints.iter().position(|configured| configured == live));
+        if let (Some(0), Some(live)) = (current_index, &current) {
             return Ok(EndpointReprobeOutcome::AlreadyPreferred {
-                endpoint: endpoints[0].to_string(),
+                endpoint: live.to_string(),
             });
         }
-        let search_limit = current_index.unwrap_or(endpoints.len());
-        let connect_timeout = probe_timeout.max(Duration::from_secs(2));
-        for candidate in &endpoints[..search_limit] {
-            if !probe_endpoint_reachable(candidate, probe_timeout).await {
+        let connect_timeout = probe_timeout.max(MIN_CONNECT_TIMEOUT);
+        for candidate in endpoints
+            .iter()
+            .take(current_index.unwrap_or(endpoints.len()))
+        {
+            if !self.probe_endpoint(candidate, probe_timeout).await {
                 continue;
             }
-            if self.whatami() == WhatAmI::Client {
-                let previous = current_endpoint.as_ref().map(ToString::to_string);
-                let transports_to_close = self.manager().get_transports_unicast().await;
-                for transport in transports_to_close {
-                    clear_runtime_session_endpoints(&transport);
-                    let _ = transport.close().await;
-                }
-                match tokio::time::timeout(connect_timeout, self.peer_connector(candidate.clone()))
-                    .await
-                {
-                    Ok(Ok(())) => {
-                        return Ok(EndpointReprobeOutcome::Migrated {
-                            previous,
-                            selected: candidate.to_string(),
-                        });
-                    }
-                    Ok(Err(_)) | Err(_) => {
-                        if let Some(prev) = &current_endpoint {
-                            let _ = tokio::time::timeout(
-                                connect_timeout,
-                                self.peer_connector(prev.clone()),
-                            )
-                            .await;
-                        }
-                    }
-                }
-            } else if matches!(
-                tokio::time::timeout(connect_timeout, self.peer_connector(candidate.clone())).await,
-                Ok(Ok(()))
-            ) {
+            let connected = if self.whatami() == WhatAmI::Client {
+                self.switch_client_link(candidate, connect_timeout).await
+            } else {
+                self.connect_endpoint(candidate, connect_timeout).await
+            };
+            if connected {
                 return Ok(EndpointReprobeOutcome::Migrated {
-                    previous: current_endpoint.as_ref().map(ToString::to_string),
+                    previous: current.as_ref().map(ToString::to_string),
                     selected: candidate.to_string(),
                 });
             }
         }
         Ok(EndpointReprobeOutcome::NoPreferredReachable {
-            current: current_endpoint.map(|ep| ep.to_string()),
+            current: self
+                .live_endpoint(&endpoints)
+                .await
+                .map(|live| live.to_string()),
         })
     }
 
     /// Replace configured connect endpoints at runtime and reconcile live
     /// unicast transport links while preserving `ZenohId` and active
     /// declarations.
+    ///
+    /// A client keeps its live link until a new endpoint has authenticated itself. If none does,
+    /// this returns an error, and the client uses the new endpoints once it loses the link.
     pub(crate) async fn update_connect_endpoints(
         &self,
         raw_endpoints: Vec<String>,
@@ -1719,40 +1750,32 @@ impl Runtime {
             .insert_json5("connect/endpoints", &encoded)?;
         self.state.config.notify("connect/endpoints");
 
-        let active_transports = self.manager().get_transports_unicast().await;
-        let connect_timeout = probe_timeout.max(Duration::from_secs(2));
+        let runtime = self.clone();
+        self.run_endpoint_switch(async move { runtime.switch_to_any(parsed, probe_timeout).await })
+            .await
+    }
+
+    async fn switch_to_any(
+        &self,
+        parsed: Vec<EndPoint>,
+        probe_timeout: Duration,
+    ) -> ZResult<Option<String>> {
+        let connect_timeout = probe_timeout.max(MIN_CONNECT_TIMEOUT);
         if self.whatami() == WhatAmI::Client {
-            let mut already_preferred = false;
-            for transport in &active_transports {
-                let eps = read_runtime_session_endpoints(transport);
-                if eps.iter().any(|ep| ep == &parsed[0]) {
-                    already_preferred = true;
-                }
-            }
-            if already_preferred {
-                return Ok(Some(parsed[0].to_string()));
-            }
-            for transport in active_transports {
-                clear_runtime_session_endpoints(&transport);
-                let _ = transport.close().await;
-            }
             for candidate in &parsed {
-                if !probe_endpoint_reachable(candidate, probe_timeout).await {
-                    continue;
-                }
-                if matches!(
-                    tokio::time::timeout(connect_timeout, self.peer_connector(candidate.clone()))
-                        .await,
-                    Ok(Ok(()))
-                ) {
+                if self.live_endpoint(&parsed).await.as_ref() == Some(candidate)
+                    || (self.probe_endpoint(candidate, probe_timeout).await
+                        && self.switch_client_link(candidate, connect_timeout).await)
+                {
                     return Ok(Some(candidate.to_string()));
                 }
             }
-            bail!(
-                "Unable to connect to any updated endpoint in {:?}",
-                raw_endpoints
-            );
+            if self.live_endpoint(&parsed).await.is_none() {
+                self.restart_client_reconnect();
+            }
+            bail!("Unable to connect to any updated endpoint in {:?}", parsed);
         } else {
+            let active_transports = self.manager().get_transports_unicast().await;
             let desired: HashSet<EndPoint> = parsed.iter().cloned().collect();
             let mut already_open = HashSet::new();
             for transport in active_transports {
@@ -1774,15 +1797,8 @@ impl Runtime {
                     }
                     continue;
                 }
-                if probe_endpoint_reachable(candidate, probe_timeout).await
-                    && matches!(
-                        tokio::time::timeout(
-                            connect_timeout,
-                            self.peer_connector(candidate.clone())
-                        )
-                        .await,
-                        Ok(Ok(()))
-                    )
+                if self.probe_endpoint(candidate, probe_timeout).await
+                    && self.connect_endpoint(candidate, connect_timeout).await
                     && selected.is_none()
                 {
                     selected = Some(candidate.to_string());
@@ -1823,6 +1839,7 @@ mod tests {
             .parse()
             .unwrap();
         let runtime = &RuntimeBuilder::new(crate::api::session::tls_configuration().into())
+            .programmatic_tls(Some(crate::api::session::open_tls_config()))
             .build()
             .await
             .unwrap();
@@ -1889,6 +1906,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn cancelled_discovery_skips_remaining_advertised_addresses() {
         let runtime = RuntimeBuilder::new(crate::api::session::tls_configuration().into())
+            .programmatic_tls(Some(crate::api::session::open_tls_config()))
             .build()
             .await
             .unwrap();
@@ -1988,7 +2006,9 @@ mod tests {
         fallback_cfg
             .insert_json5("listen/endpoints", &format!(r#"["{fallback_ep}"]"#))
             .unwrap();
-        let fallback_router = crate::open(fallback_cfg).await.unwrap();
+        let fallback_router = crate::api::session::open_tls_session(fallback_cfg)
+            .await
+            .unwrap();
 
         // Client configured with [primary, fallback]: connects to fallback while primary is down.
         let mut client_cfg = crate::api::session::tls_configuration();
@@ -1999,7 +2019,9 @@ mod tests {
                 &format!(r#"["{primary_ep}", "{fallback_ep}"]"#),
             )
             .unwrap();
-        let client = crate::open(client_cfg).await.unwrap();
+        let client = crate::api::session::open_tls_session(client_cfg)
+            .await
+            .unwrap();
         let original_zid = client.zid();
 
         // Declare a queryable BEFORE migrating; verify it continues working after fail-back.
@@ -2030,7 +2052,9 @@ mod tests {
         primary_cfg
             .insert_json5("listen/endpoints", &format!(r#"["{primary_ep}"]"#))
             .unwrap();
-        let primary_router = crate::open(primary_cfg).await.unwrap();
+        let primary_router = crate::api::session::open_tls_session(primary_cfg)
+            .await
+            .unwrap();
 
         let migrated = client
             .reprobe_preferred_endpoints(Duration::from_millis(500))
@@ -2087,7 +2111,9 @@ mod tests {
         third_cfg
             .insert_json5("listen/endpoints", &format!(r#"["{third_ep}"]"#))
             .unwrap();
-        let third_router = crate::open(third_cfg).await.unwrap();
+        let third_router = crate::api::session::open_tls_session(third_cfg)
+            .await
+            .unwrap();
 
         let updated = client
             .update_connect_endpoints(vec![third_ep.clone()], Duration::from_millis(500))

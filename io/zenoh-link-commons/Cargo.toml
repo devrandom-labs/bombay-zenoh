@@ -22,19 +22,18 @@ license-file = { workspace = true }
 name = "bombay-zenoh-link-commons"
 repository = { workspace = true }
 rust-version = "1.88.0"
-version = "1.10.3"
+version = "1.10.4"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-tls = ["dep:rustls", "dep:rustls-webpki"]
+tls = ["dep:rustls"]
 
 [dependencies]
 async-trait = { workspace = true }
 flume = { workspace = true }
 futures = { workspace = true }
 rustls = { workspace = true, optional = true }
-rustls-webpki = { workspace = true, optional = true }
-serde = { workspace = true, features = ["default"] }
+serde = { workspace = true, features = ["default", "rc"] }
 socket2 = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = [
@@ -53,9 +52,6 @@ zenoh-protocol = { workspace = true }
 zenoh-result = { workspace = true }
 zenoh-runtime = { workspace = true }
 zenoh-util = { workspace = true }
-
-[package.metadata.cargo-machete]
-ignored = ["rustls-webpki"]
 
 [lib]
 name = "zenoh_link_commons"

@@ -13,6 +13,8 @@
 //
 #[path = "fixtures/deliveries.rs"]
 mod deliveries;
+#[path = "fixtures/managers.rs"]
+mod managers;
 
 use std::{
     any::Any,
@@ -27,6 +29,7 @@ use std::{
 };
 
 use deliveries::Deliveries;
+use managers::manager_builder;
 use zenoh_core::ztimeout;
 use zenoh_link::Link;
 use zenoh_protocol::{
@@ -48,7 +51,7 @@ use zenoh_transport::{
     TransportPeerEventHandler,
 };
 
-// These keys and certificates below are purposely generated to run TLS and mTLS tests.
+// These keys and certificates below are purposely generated to run QUIC tests.
 //
 // With 2 way authentication (mTLS), using TLS 1.3, we need two pairs of keys and certificates: one
 // for the "server" and another one for the "client".
@@ -77,11 +80,7 @@ use zenoh_transport::{
 // will validate the key and certificate brought in by the server in front of the client.
 //
 #[cfg(all(
-    any(
-        feature = "transport_tls",
-        feature = "transport_quic",
-        feature = "transport_quic_datagram"
-    ),
+    any(feature = "transport_quic", feature = "transport_quic_datagram"),
     target_family = "unix"
 ))]
 const CLIENT_KEY: &str = "-----BEGIN RSA PRIVATE KEY-----
@@ -113,11 +112,7 @@ F6/CuIw9EsAq6qIB8O88FXQqald+BZOx6AzB8Oedsz/WtMmIEmr/+Q==
 -----END RSA PRIVATE KEY-----";
 
 #[cfg(all(
-    any(
-        feature = "transport_tls",
-        feature = "transport_quic",
-        feature = "transport_quic_datagram"
-    ),
+    any(feature = "transport_quic", feature = "transport_quic_datagram"),
     target_family = "unix"
 ))]
 const CLIENT_CERT: &str = "-----BEGIN CERTIFICATE-----
@@ -142,11 +137,7 @@ abY=
 -----END CERTIFICATE-----";
 
 #[cfg(all(
-    any(
-        feature = "transport_tls",
-        feature = "transport_quic",
-        feature = "transport_quic_datagram"
-    ),
+    any(feature = "transport_quic", feature = "transport_quic_datagram"),
     target_family = "unix"
 ))]
 const CLIENT_CA: &str = "-----BEGIN CERTIFICATE-----
@@ -170,11 +161,7 @@ Ck0v2xSPAiVjg6w65rUQeW6uB5m0T2wyj+wm0At8vzhZPlgS1fKhcmT2dzOq3+oN
 R+IdLiXcyIkg0m9N8I17p0ljCSkbrgGMD3bbePRTfg==
 -----END CERTIFICATE-----";
 
-#[cfg(any(
-    feature = "transport_tls",
-    feature = "transport_quic",
-    feature = "transport_quic_datagram"
-))]
+#[cfg(any(feature = "transport_quic", feature = "transport_quic_datagram"))]
 const SERVER_KEY: &str = "-----BEGIN RSA PRIVATE KEY-----
 MIIEpAIBAAKCAQEAmDCySqKHPmEZShDH3ldPaV/Zsh9+HlHFLk9H10vJZj5WfzVu
 5puZQ8GvBFIOtVrl0L9qLkA6bZiHHXm/8OEVvd135ZMp4NV23fdTsEASXfvGVQY8
@@ -203,11 +190,7 @@ H7HZKUCly2lCIizZdDVBkz4AWvaJlRc/3lE2Hd3Es6E52kTvROVKhdz06xuS8t5j
 ESElGO6qXEA821RpQp+2+uhL90+iC294cPqlS5LDmvTMypVDHzrxPQ==
 -----END RSA PRIVATE KEY-----";
 
-#[cfg(any(
-    feature = "transport_tls",
-    feature = "transport_quic",
-    feature = "transport_quic_datagram"
-))]
+#[cfg(any(feature = "transport_quic", feature = "transport_quic_datagram"))]
 const SERVER_CERT: &str = "-----BEGIN CERTIFICATE-----
 MIIDLjCCAhagAwIBAgIIW1mAtJWJAJYwDQYJKoZIhvcNAQELBQAwIDEeMBwGA1UE
 AxMVbWluaWNhIHJvb3QgY2EgNGRjYzJmMCAXDTIzMDMwNjE2NDEwNloYDzIxMjMw
@@ -229,11 +212,7 @@ C1LSpiiQUaRSglOvYf/Zx6r+4BOS4OaaArwHkecZQqBSCcBLEAyb/FaaXdBowI0U
 PQ4=
 -----END CERTIFICATE-----";
 
-#[cfg(any(
-    feature = "transport_tls",
-    feature = "transport_quic",
-    feature = "transport_quic_datagram"
-))]
+#[cfg(any(feature = "transport_quic", feature = "transport_quic_datagram"))]
 const SERVER_CA: &str = "-----BEGIN CERTIFICATE-----
 MIIDSzCCAjOgAwIBAgIITcwv1N10nqEwDQYJKoZIhvcNAQELBQAwIDEeMBwGA1UE
 AxMVbWluaWNhIHJvb3QgY2EgNGRjYzJmMCAXDTIzMDMwNjE2NDEwNloYDzIxMjMw
@@ -339,7 +318,7 @@ async fn open_transport_unicast(
         max_router_links,
         lowlatency_transport,
     );
-    let router_manager = TransportManager::builder()
+    let router_manager = manager_builder("B_router")
         .zid(router_id)
         .whatami(WhatAmI::Router)
         .unicast(unicast)
@@ -358,7 +337,7 @@ async fn open_transport_unicast(
         max_client_links,
         lowlatency_transport,
     );
-    let client_manager = TransportManager::builder()
+    let client_manager = manager_builder("B_client")
         .whatami(WhatAmI::Client)
         .zid(client_id)
         .unicast(unicast)
@@ -1035,26 +1014,11 @@ async fn transport_unicast_tcp_udp_unix() {
 
 #[cfg(all(feature = "transport_tls", target_family = "unix"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn transport_unicast_tls_only_server() {
-    use zenoh_link_commons::tls::config::*;
-
+async fn transport_unicast_tls_only() {
     zenoh_util::init_log_from_env_or("error");
 
-    // Define the locator
-    let mut endpoint: EndPoint = format!("tls/localhost:{}", get_free_tcp_port())
+    let endpoint: EndPoint = format!("tls/localhost:{}", get_free_tcp_port())
         .parse()
-        .unwrap();
-    endpoint
-        .config_mut()
-        .extend_from_iter(
-            [
-                (TLS_ROOT_CA_CERTIFICATE_RAW, SERVER_CA),
-                (TLS_LISTEN_CERTIFICATE_RAW, SERVER_CERT),
-                (TLS_LISTEN_PRIVATE_KEY_RAW, SERVER_KEY),
-            ]
-            .iter()
-            .copied(),
-        )
         .unwrap();
 
     // Define the reliability and congestion control
@@ -1130,221 +1094,52 @@ async fn transport_unicast_quic_only_server() {
 
 #[cfg(all(feature = "transport_tls", target_family = "unix"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn transport_unicast_tls_only_mutual_success() {
-    use zenoh_link_commons::tls::config::*;
-
+async fn transport_unicast_tls_refuses_unproven_peers() {
     zenoh_util::init_log_from_env_or("error");
 
-    let client_auth = "true";
-
-    // Define the locator
-    let port = get_free_tcp_port();
-    let mut client_endpoint: EndPoint = format!("tls/localhost:{port}").parse().unwrap();
-    client_endpoint
-        .config_mut()
-        .extend_from_iter(
-            [
-                (TLS_ROOT_CA_CERTIFICATE_RAW, SERVER_CA),
-                (TLS_CONNECT_CERTIFICATE_RAW, CLIENT_CERT),
-                (TLS_CONNECT_PRIVATE_KEY_RAW, CLIENT_KEY),
-                (TLS_ENABLE_MTLS, client_auth),
-            ]
-            .iter()
-            .copied(),
-        )
+    let server = Carrier::new(&cluster_member("B_server"));
+    let router = TransportManager::builder()
+        .whatami(WhatAmI::Router)
+        .programmatic_tls(Some(server.programmatic_tls(Trust::nodes(["B_client"]))))
+        .build_test(Arc::new(Deliveries::default()))
         .unwrap();
+    let locator = ztimeout!(router.add_listener("tls/127.0.0.1:0".parse().unwrap())).unwrap();
 
-    // Define the locator
-    let mut server_endpoint: EndPoint = format!("tls/localhost:{port}").parse().unwrap();
-    server_endpoint
-        .config_mut()
-        .extend_from_iter(
-            [
-                (TLS_ROOT_CA_CERTIFICATE_RAW, CLIENT_CA),
-                (TLS_LISTEN_CERTIFICATE_RAW, SERVER_CERT),
-                (TLS_LISTEN_PRIVATE_KEY_RAW, SERVER_KEY),
-                (TLS_ENABLE_MTLS, client_auth),
-            ]
-            .iter()
-            .copied(),
-        )
-        .unwrap();
-    // Define the reliability and congestion control
-    let channel = [
-        Channel {
-            priority: Priority::DEFAULT,
-            reliability: Reliability::Reliable,
-        },
-        Channel {
-            priority: Priority::DEFAULT,
-            reliability: Reliability::BestEffort,
-        },
-        Channel {
-            priority: Priority::RealTime,
-            reliability: Reliability::Reliable,
-        },
-        Channel {
-            priority: Priority::RealTime,
-            reliability: Reliability::BestEffort,
-        },
+    let client = Carrier::new(&cluster_member("B_client"));
+    let untrusted = Carrier::new(&cluster_member("B_stranger"));
+    let anonymous = Carrier::anonymous();
+    let cases = [
+        ("a trusted pair", &client, Trust::nodes(["B_server"]), true),
+        (
+            "an untrusted dialer",
+            &untrusted,
+            Trust::nodes(["B_server"]),
+            false,
+        ),
+        (
+            "a dialer without identity",
+            &anonymous,
+            Trust::nodes(["B_server"]),
+            false,
+        ),
+        (
+            "an untrusted listener",
+            &client,
+            Trust::nodes(["B_other"]),
+            false,
+        ),
     ];
-    // Run
-    let client_endpoints = vec![client_endpoint];
-    let server_endpoints = vec![server_endpoint];
-    run_with_universal_transport(
-        &client_endpoints,
-        &server_endpoints,
-        &channel,
-        &MSG_SIZE_ALL,
-    )
-    .await;
-}
-
-#[cfg(all(feature = "transport_tls", target_family = "unix"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn transport_unicast_tls_only_mutual_no_client_certs_failure() {
-    use std::vec;
-
-    use zenoh_link_commons::tls::config::*;
-
-    zenoh_util::init_log_from_env_or("error");
-
-    // Define the locator
-    let port = get_free_tcp_port();
-    let mut client_endpoint: EndPoint = format!("tls/localhost:{port}").parse().unwrap();
-    client_endpoint
-        .config_mut()
-        .extend_from_iter([(TLS_ROOT_CA_CERTIFICATE_RAW, SERVER_CA)].iter().copied())
-        .unwrap();
-
-    // Define the locator
-    let mut server_endpoint: EndPoint = format!("tls/localhost:{port}").parse().unwrap();
-    server_endpoint
-        .config_mut()
-        .extend_from_iter(
-            [
-                (TLS_ROOT_CA_CERTIFICATE_RAW, CLIENT_CA),
-                (TLS_LISTEN_CERTIFICATE_RAW, SERVER_CERT),
-                (TLS_LISTEN_PRIVATE_KEY_RAW, SERVER_KEY),
-                (TLS_ENABLE_MTLS, "true"),
-            ]
-            .iter()
-            .copied(),
-        )
-        .unwrap();
-    // Define the reliability and congestion control
-    let channel = [
-        Channel {
-            priority: Priority::DEFAULT,
-            reliability: Reliability::Reliable,
-        },
-        Channel {
-            priority: Priority::DEFAULT,
-            reliability: Reliability::BestEffort,
-        },
-        Channel {
-            priority: Priority::RealTime,
-            reliability: Reliability::Reliable,
-        },
-        Channel {
-            priority: Priority::RealTime,
-            reliability: Reliability::BestEffort,
-        },
-    ];
-    // Run
-    let client_endpoints = vec![client_endpoint];
-    let server_endpoints = vec![server_endpoint];
-    let result = std::panic::catch_unwind(|| {
-        tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(run_with_universal_transport(
-                &client_endpoints,
-                &server_endpoints,
-                &channel,
-                &MSG_SIZE_ALL,
-            ))
-    });
-    assert!(result.is_err());
-}
-
-#[cfg(all(feature = "transport_tls", target_family = "unix"))]
-#[test]
-fn transport_unicast_tls_only_mutual_wrong_client_certs_failure() {
-    use zenoh_link_commons::tls::config::*;
-
-    zenoh_util::init_log_from_env_or("error");
-
-    let client_auth = "true";
-
-    // Define the locator
-    let port = get_free_tcp_port();
-    let mut client_endpoint: EndPoint = format!("tls/localhost:{port}").parse().unwrap();
-    client_endpoint
-        .config_mut()
-        .extend_from_iter(
-            [
-                (TLS_ROOT_CA_CERTIFICATE_RAW, SERVER_CA),
-                // Using the SERVER_CERT and SERVER_KEY in the client to simulate the case the client has
-                // wrong certificates and keys. The SERVER_CA (cetificate authority) will not recognize
-                // these certificates as it is expecting to receive CLIENT_CERT and CLIENT_KEY from the
-                // client.
-                (TLS_CONNECT_CERTIFICATE_RAW, SERVER_CERT),
-                (TLS_CONNECT_PRIVATE_KEY_RAW, SERVER_KEY),
-                (TLS_ENABLE_MTLS, client_auth),
-            ]
-            .iter()
-            .copied(),
-        )
-        .unwrap();
-
-    // Define the locator
-    let mut server_endpoint: EndPoint = format!("tls/localhost:{port}").parse().unwrap();
-    server_endpoint
-        .config_mut()
-        .extend_from_iter(
-            [
-                (TLS_ROOT_CA_CERTIFICATE_RAW, CLIENT_CA),
-                (TLS_LISTEN_CERTIFICATE_RAW, SERVER_CERT),
-                (TLS_LISTEN_PRIVATE_KEY_RAW, SERVER_KEY),
-                (TLS_ENABLE_MTLS, client_auth),
-            ]
-            .iter()
-            .copied(),
-        )
-        .unwrap();
-    // Define the reliability and congestion control
-    let channel = [
-        Channel {
-            priority: Priority::DEFAULT,
-            reliability: Reliability::Reliable,
-        },
-        Channel {
-            priority: Priority::DEFAULT,
-            reliability: Reliability::BestEffort,
-        },
-        Channel {
-            priority: Priority::RealTime,
-            reliability: Reliability::Reliable,
-        },
-        Channel {
-            priority: Priority::RealTime,
-            reliability: Reliability::BestEffort,
-        },
-    ];
-    // Run
-    let client_endpoints = vec![client_endpoint];
-    let server_endpoints = vec![server_endpoint];
-    let result = std::panic::catch_unwind(|| {
-        tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(run_with_universal_transport(
-                &client_endpoints,
-                &server_endpoints,
-                &channel,
-                &MSG_SIZE_ALL,
-            ))
-    });
-    assert!(result.is_err());
+    for (case, carrier, trust, accepted) in cases {
+        let dialer = TransportManager::builder()
+            .whatami(WhatAmI::Client)
+            .programmatic_tls(Some(carrier.programmatic_tls(trust)))
+            .build_test(Arc::new(SHClient))
+            .unwrap();
+        let opened = ztimeout!(dialer.open_transport_unicast(locator.clone().into()));
+        assert_eq!(opened.is_ok(), accepted, "{case}: {opened:?}");
+        ztimeout!(dialer.close());
+    }
+    ztimeout!(router.close());
 }
 
 #[cfg(all(feature = "transport_quic", target_family = "unix"))]
@@ -1941,7 +1736,7 @@ async fn open_transport_unicast_multi_rx_tests(
         server_endpoints.len(),
         lowlatency_transport,
     );
-    let router_manager = TransportManager::builder()
+    let router_manager = manager_builder("B_router")
         .zid(router_id)
         .whatami(WhatAmI::Router)
         .unicast(unicast)
@@ -1960,7 +1755,7 @@ async fn open_transport_unicast_multi_rx_tests(
         client_endpoints.len(),
         lowlatency_transport,
     );
-    let client_manager = TransportManager::builder()
+    let client_manager = manager_builder("B_client")
         .whatami(WhatAmI::Client)
         .zid(client_id)
         .unicast(unicast)
@@ -2964,7 +2759,7 @@ async fn transport_unicast_with_zid_matching() {
         1,
         false,
     );
-    let router_manager = TransportManager::builder()
+    let router_manager = manager_builder("B_router")
         .zid(router_id)
         .whatami(WhatAmI::Router)
         .unicast(unicast)
@@ -2982,7 +2777,7 @@ async fn transport_unicast_with_zid_matching() {
         1,
         false,
     );
-    let client_manager = TransportManager::builder()
+    let client_manager = manager_builder("B_client")
         .whatami(WhatAmI::Client)
         .zid(client_id)
         .unicast(unicast)
@@ -3022,7 +2817,7 @@ async fn transport_unicast_with_zid_mismatch() {
         1,
         false,
     );
-    let router_manager = TransportManager::builder()
+    let router_manager = manager_builder("B_router")
         .zid(router_id)
         .whatami(WhatAmI::Router)
         .unicast(unicast)
@@ -3040,7 +2835,7 @@ async fn transport_unicast_with_zid_mismatch() {
         1,
         false,
     );
-    let client_manager = TransportManager::builder()
+    let client_manager = manager_builder("B_client")
         .whatami(WhatAmI::Client)
         .zid(client_id)
         .unicast(unicast)
@@ -3073,7 +2868,7 @@ async fn transport_unicast_with_zid_multilink() {
 
     let router_handler = Arc::new(Deliveries::default());
     let unicast = make_transport_manager_builder(2, false);
-    let router_manager = TransportManager::builder()
+    let router_manager = manager_builder("B_router")
         .zid(router_id)
         .whatami(WhatAmI::Router)
         .unicast(unicast)
@@ -3094,7 +2889,7 @@ async fn transport_unicast_with_zid_multilink() {
     }
 
     let unicast = make_transport_manager_builder(2, false);
-    let client_manager = TransportManager::builder()
+    let client_manager = manager_builder("B_client")
         .whatami(WhatAmI::Client)
         .zid(client_id)
         .unicast(unicast)
@@ -3289,17 +3084,11 @@ use tokio::{
     time::{timeout, Instant},
 };
 #[cfg(all(feature = "transport_tls", target_family = "unix"))]
-use tokio_rustls::rustls::{
-    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName},
-    version::TLS13,
-    ClientConfig, ClientConnection, ProtocolVersion, RootCertStore,
-};
+use tokio_rustls::rustls::{pki_types::ServerName, ClientConnection, ProtocolVersion};
 #[cfg(all(feature = "transport_tls", target_family = "unix"))]
-use zenoh_link_commons::tls::config::{
-    TLS_CONNECT_CERTIFICATE_RAW, TLS_CONNECT_PRIVATE_KEY_RAW, TLS_ENABLE_MTLS,
-    TLS_HANDSHAKE_TIMEOUT_MS, TLS_LISTEN_CERTIFICATE_RAW, TLS_LISTEN_PRIVATE_KEY_RAW,
-    TLS_ROOT_CA_CERTIFICATE_RAW, TLS_USE_PUBLIC_PKI, TLS_VERIFY_NAME_ON_CONNECT,
-};
+use zenoh_link_commons::tls::config::TLS_HANDSHAKE_TIMEOUT_MS;
+#[cfg(all(feature = "transport_tls", target_family = "unix"))]
+use zenoh_test_tls::{cluster_member, Carrier, Trust};
 
 #[cfg(all(feature = "transport_tls", target_family = "unix"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3327,7 +3116,7 @@ async fn observe_transport_pressure(listener_role: WhatAmI, caller_role: WhatAmI
         let live_id = ZenohIdProto::try_from([2]).unwrap();
         let retry_id = ZenohIdProto::try_from([3]).unwrap();
         let received = Arc::new(Deliveries::default());
-        let listener = TransportManager::builder()
+        let listener = manager_builder("B_listener")
             .zid(listener_id)
             .whatami(listener_role)
             .unicast(
@@ -3337,7 +3126,7 @@ async fn observe_transport_pressure(listener_role: WhatAmI, caller_role: WhatAmI
             )
             .build_test(received.clone())
             .unwrap();
-        let live = TransportManager::builder()
+        let live = manager_builder("B_live")
             .zid(live_id)
             .whatami(caller_role)
             .unicast(
@@ -3347,7 +3136,7 @@ async fn observe_transport_pressure(listener_role: WhatAmI, caller_role: WhatAmI
             )
             .build_test(Arc::new(SHClient))
             .unwrap();
-        let retry = TransportManager::builder()
+        let retry = manager_builder("B_retry")
             .zid(retry_id)
             .whatami(caller_role)
             .unicast(
@@ -3360,17 +3149,7 @@ async fn observe_transport_pressure(listener_role: WhatAmI, caller_role: WhatAmI
         let mut supplied: EndPoint = "tls/localhost:0".parse().unwrap();
         supplied
             .config_mut()
-            .extend_from_iter(
-                [
-                    (TLS_ROOT_CA_CERTIFICATE_RAW, CLIENT_CA),
-                    (TLS_LISTEN_CERTIFICATE_RAW, SERVER_CERT),
-                    (TLS_LISTEN_PRIVATE_KEY_RAW, SERVER_KEY),
-                    (TLS_ENABLE_MTLS, "true"),
-                    (TLS_USE_PUBLIC_PKI, "false"),
-                    (TLS_HANDSHAKE_TIMEOUT_MS, "10000"),
-                ]
-                .into_iter(),
-            )
+            .extend_from_iter([(TLS_HANDSHAKE_TIMEOUT_MS, "10000")].into_iter())
             .unwrap();
         let bound = timeout(IO_WAIT, listener.add_listener(supplied.clone()))
             .await
@@ -3383,21 +3162,7 @@ async fn observe_transport_pressure(listener_role: WhatAmI, caller_role: WhatAmI
             supplied.config(),
         )
         .unwrap();
-        let mut endpoint = EndPoint::from(bound.clone());
-        endpoint
-            .config_mut()
-            .extend_from_iter(
-                [
-                    (TLS_ROOT_CA_CERTIFICATE_RAW, SERVER_CA),
-                    (TLS_CONNECT_CERTIFICATE_RAW, CLIENT_CERT),
-                    (TLS_CONNECT_PRIVATE_KEY_RAW, CLIENT_KEY),
-                    (TLS_ENABLE_MTLS, "true"),
-                    (TLS_USE_PUBLIC_PKI, "false"),
-                    (TLS_VERIFY_NAME_ON_CONNECT, "true"),
-                ]
-                .into_iter(),
-            )
-            .unwrap();
+        let endpoint = EndPoint::from(bound.clone());
         let established = timeout(IO_WAIT, live.open_transport_unicast(endpoint.clone()))
             .await
             .expect("initial native open guard")
@@ -3408,20 +3173,8 @@ async fn observe_transport_pressure(listener_role: WhatAmI, caller_role: WhatAmI
             }
         })
         .await;
-        let mut roots = RootCertStore::empty();
-        for original in CertificateDer::pem_slice_iter(SERVER_CA.as_bytes()) {
-            roots.add(original.unwrap()).unwrap();
-        }
-        let certificates = CertificateDer::pem_slice_iter(CLIENT_CERT.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let key = PrivateKeyDer::from_pem_slice(CLIENT_KEY.as_bytes()).unwrap();
-        let configuration = ClientConfig::builder_with_protocol_versions(&[&TLS13])
-            .with_root_certificates(roots)
-            .with_client_auth_cert(certificates, key)
-            .unwrap();
         let mut held_tls = ClientConnection::new(
-            Arc::new(configuration),
+            Carrier::new(&cluster_member("B_held")).client_config(Trust::AnyCarrier),
             ServerName::try_from("localhost").unwrap(),
         )
         .unwrap();
@@ -3701,8 +3454,8 @@ async fn observe_transport_pressure(listener_role: WhatAmI, caller_role: WhatAmI
             assert_eq!(transports.len(), 0);
         }
         assert!(
-            pressured.as_ref().unwrap().is_err(),
-            "full native open succeeded while the first authenticated handshake was held"
+            pressured.as_ref().unwrap().is_ok(),
+            "a stalled TLS handshake must not black out concurrent transport opens while session slots remain"
         );
     })
     .await
